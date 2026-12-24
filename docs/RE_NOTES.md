@@ -50,7 +50,7 @@ All addresses are guest virtual addresses from `D:\default.xbe`.
 | `0x002F575B` | `IDirectSoundStream_Pause` | `stdcall(8)` | `(pStream, dwPause)` (`1` = pause, `0` = resume) |
 | `0x002F5760` | `IDirectSoundStream_FlushEx` | `stdcall(16)` | `(pStream, rtTimeStamp, dwFlags)` |
 | `0x002F6110` | `IDirectSoundStream_SetMixBins` | `stdcall(8)` | `(pStream, pMixBins)`. Bound to `b3-xbox-dsound` |
-| `0x002F6770` | `IDirectSoundStream_SetFormat` | `stdcall(8)` | `(pStream, pWaveFormatEx)` |
+| `0x002F6770` | `IDirectSoundStream_SetFormat` | `stdcall(8)` | `(pStream, pWaveFormatEx)`. Bound to `b3-xbox-dsound` |
 | `0x002F6C30` | `IDirectSound_CommitDeferredSettings` | `stdcall(4)` | Returns `S_OK` |
 | `0x002F7128` | `IDirectSound_CreateSoundBuffer` | `stdcall` | Bound to `b3-xbox-dsound` |
 | `0x002F7170` | `IDirectSound_SetDistanceFactor` | `stdcall(12)` | Returns `S_OK` |

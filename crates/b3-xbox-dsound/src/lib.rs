@@ -166,6 +166,7 @@ pub struct DSoundHleState {
     pub(crate) distance_factor: f32,
     pub(crate) rolloff_factor: f32,
     pub(crate) doppler_factor: f32,
+    pub stream_vtbl_entries: [u32; 7],
 }
 
 impl DSoundHleState {
@@ -189,6 +190,7 @@ impl DSoundHleState {
             distance_factor: 1.0,
             rolloff_factor: 1.0,
             doppler_factor: 1.0,
+            stream_vtbl_entries: [0; 7],
         }
     }
 

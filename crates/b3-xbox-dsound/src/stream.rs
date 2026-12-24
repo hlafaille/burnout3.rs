@@ -318,4 +318,70 @@ pub fn register(table: &mut DispatchTable, state: &Arc<Mutex<DSoundHleState>>) {
             }),
         );
     }
+
+    // HRESULT IDirectSoundStream_SetFormat(pStream, pWaveFormatEx)
+    {
+        let st = Arc::clone(state);
+        table.register_native_symbol(
+            "dsound::IDirectSoundStream_SetFormat",
+            Arc::new(move |ctx, mem, _table| {
+                let stream_va = read_stack_arg(ctx, mem, 0)?;
+                let wfx_va = read_stack_arg(ctx, mem, 1)?;
+                if wfx_va != 0
+                    && let Ok(fmt) = crate::read_wave_format(mem, wfx_va)
+                {
+                    let mut guard = st.lock().unwrap();
+                    if let Some(info) = guard.streams.get_mut(&stream_va) {
+                        info.format_tag = fmt.format_tag;
+                        info.channels = fmt.channels.max(1) as usize;
+                        info.sample_rate = fmt.sample_rate.max(1);
+                        info.bits_per_sample = fmt.bits_per_sample;
+                        let voice_id = info.voice_id;
+                        let sr = info.sample_rate;
+                        guard.mixer.set_voice_frequency(voice_id, sr);
+                    }
+                }
+                return_with_abi(ctx, mem, Abi::Stdcall { stack_bytes: 8 }, DS_OK)?;
+                Ok(())
+            }),
+        );
+    }
+
+    // HRESULT IDirectSoundStream_Pause(pStream, dwPause)
+    {
+        let st = Arc::clone(state);
+        table.register_native_symbol(
+            "dsound::IDirectSoundStream_Pause",
+            Arc::new(move |ctx, mem, _table| {
+                let stream_va = read_stack_arg(ctx, mem, 0)?;
+                let pause = read_stack_arg(ctx, mem, 1)? != 0;
+                let mut guard = st.lock().unwrap();
+                if let Some(info) = guard.streams.get_mut(&stream_va) {
+                    info.paused = pause;
+                    let voice_id = info.voice_id;
+                    if pause {
+                        guard.mixer.stop_voice(voice_id);
+                    } else {
+                        guard.mixer.play_voice(voice_id, false);
+                    }
+                }
+                return_with_abi(ctx, mem, Abi::Stdcall { stack_bytes: 8 }, DS_OK)?;
+                Ok(())
+            }),
+        );
+    }
+
+    // Populate IDirectSoundStream COM vtable thunks (offsets 0x00..=0x18).
+    let vtbl = [
+        table.alloc_synthetic_thunk("dsound::IDirectSoundStream_AddRef"),
+        table.alloc_synthetic_thunk("dsound::IDirectSoundStream_Release"),
+        table.alloc_synthetic_thunk("dsound::IDirectSoundStream_GetInfo"),
+        table.alloc_synthetic_thunk("dsound::IDirectSoundStream_GetStatus"),
+        table.alloc_synthetic_thunk("dsound::IDirectSoundStream_Process"),
+        table.alloc_synthetic_thunk("dsound::IDirectSoundStream_Discontinuity"),
+        table.alloc_synthetic_thunk("dsound::IDirectSoundStream_Flush"),
+    ];
+    if let Ok(mut guard) = state.lock() {
+        guard.stream_vtbl_entries = vtbl;
+    }
 }

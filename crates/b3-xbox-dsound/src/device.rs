@@ -103,6 +103,16 @@ pub(crate) fn create_sound_stream_internal(
         return Err(DSERR_OUTOFMEMORY);
     };
     let handle_va = state.alloc_handle();
+    const STREAM_VTBL_VA: u32 = 0x7E00_0040;
+    mem.set_permissions(
+        0x7E00_0000,
+        0x0001_0000,
+        b3_runtime::PagePerm::READ | b3_runtime::PagePerm::WRITE,
+    );
+    for (i, &thunk_va) in state.stream_vtbl_entries.iter().enumerate() {
+        let _ = mem.write_u32(STREAM_VTBL_VA.wrapping_add((i as u32) * 4), thunk_va);
+    }
+    let _ = mem.write_u32(handle_va, STREAM_VTBL_VA);
     state.streams.insert(
         handle_va,
         StreamInfo {
