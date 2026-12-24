@@ -5,9 +5,15 @@ use std::sync::{Arc, Mutex};
 use b3_runtime::DispatchTable;
 
 pub mod osintf;
+pub mod xb2drend;
+pub mod xbcache;
+pub mod xbconvrt;
 pub mod xbdevice;
 pub mod xbmemory;
+pub mod xbraster;
 pub mod xbrendst;
+pub mod xbsprite;
+pub mod xbtexdic;
 
 pub use xbdevice::{
     NUM_STANDARD_FUNCTIONS, RW_DEVICE_SYSTEM_CLOSE, RW_DEVICE_SYSTEM_FINALIZESTART,

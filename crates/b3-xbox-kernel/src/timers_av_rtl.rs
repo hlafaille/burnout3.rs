@@ -1,9 +1,927 @@
-//! Xbox kernel timer, AV, and RTL ordinal shims (implemented in Wave 5).
+//! Xbox kernel timers, AV/display mode, RTL string/exception helpers, pool
+//! allocation, and offline network stubs.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use b3_runtime::DispatchTable;
+use b3_runtime::{
+    Abi, DispatchTable, ExecTrap, PagePerm, SymbolManifest, read_stack_arg, return_with_abi,
+};
 
-use crate::state::XboxKernelState;
+use crate::state::{
+    NTSTATUS_INVALID_HANDLE, NTSTATUS_INVALID_PARAMETER, NTSTATUS_NO_MEMORY,
+    NTSTATUS_OBJECT_NAME_NOT_FOUND, NTSTATUS_SUCCESS, XboxKernelState,
+};
 
-pub fn register(_table: &mut DispatchTable, _kernel: Arc<XboxKernelState>) {}
+/// Xbox ACPI performance counter frequency in Hz (3.375 MHz).
+pub const XBOX_PERF_FREQ_HZ: u64 = 3_375_000;
+
+/// SMC tray state value indicating a closed tray with a game disc present.
+pub const SMC_TRAY_CLOSED_MEDIA: u32 = 0x60;
+
+/// Number of 100-nanosecond intervals between 1601-01-01 (FILETIME epoch) and 1970-01-01 (Unix epoch).
+const FILETIME_UNIX_EPOCH_OFFSET: u64 = 116_444_736_000_000_000;
+
+/// NTSTATUS indicating the output buffer was too small.
+const NTSTATUS_BUFFER_TOO_SMALL: u32 = 0xC000_0023;
+/// NTSTATUS indicating access was denied.
+const NTSTATUS_ACCESS_DENIED: u32 = 0xC000_0022;
+/// NTSTATUS indicating no such file exists.
+const NTSTATUS_NO_SUCH_FILE: u32 = 0xC000_000F;
+/// NTSTATUS indicating an object name collision.
+const NTSTATUS_OBJECT_NAME_COLLISION: u32 = 0xC000_0035;
+/// NTSTATUS indicating end of file.
+const NTSTATUS_END_OF_FILE: u32 = 0xC000_0011;
+
+/// Maximum bytes scanned when computing an ANSI string length in guest memory.
+const MAX_ANSI_LEN: usize = u16::MAX as usize - 1;
+
+/// Default alignment for pool allocations.
+const POOL_ALLOC_ALIGN: u32 = 16;
+
+// Kernel export ordinals handled in this module.
+const ORD_AV_GET_SAVED_DATA_ADDRESS: u16 = 1;
+const ORD_AV_SEND_TV_ENCODER_OPTION: u16 = 2;
+const ORD_AV_SET_SAVED_DATA_ADDRESS: u16 = 3;
+const ORD_AV_SET_DISPLAY_MODE: u16 = 4;
+const ORD_DBG_PRINT: u16 = 8;
+const ORD_EX_ALLOCATE_POOL: u16 = 14;
+const ORD_EX_ALLOCATE_POOL_WITH_TAG: u16 = 15;
+const ORD_EX_FREE_POOL: u16 = 17;
+const ORD_HAL_RETURN_TO_FIRMWARE: u16 = 40;
+const ORD_HAL_READ_SMC_TRAY_STATE: u16 = 49;
+const ORD_KE_QUERY_PERFORMANCE_COUNTER: u16 = 126;
+const ORD_KE_QUERY_PERFORMANCE_FREQUENCY: u16 = 127;
+const ORD_KE_QUERY_SYSTEM_TIME: u16 = 128;
+const ORD_PHY_GET_LINK_STATE: u16 = 252;
+const ORD_RTL_ANSI_STRING_TO_UNICODE_STRING: u16 = 260;
+const ORD_RTL_FREE_UNICODE_STRING: u16 = 286;
+const ORD_RTL_INIT_ANSI_STRING: u16 = 289;
+const ORD_RTL_NT_STATUS_TO_DOS_ERROR: u16 = 301;
+const ORD_RTL_UNICODE_STRING_TO_ANSI_STRING: u16 = 308;
+const ORD_RTL_UNWIND: u16 = 312;
+
+/// Registers timer, HAL, AV/display, pool, RTL, and PHY link-state kernel
+/// ordinal handlers into `table`.
+pub fn register(table: &mut DispatchTable, kernel: Arc<XboxKernelState>) {
+    // KeQueryPerformanceCounter (126): stdcall(0) -> LARGE_INTEGER in EDX:EAX
+    {
+        let k = Arc::clone(&kernel);
+        table.register_native_symbol(
+            format!("xboxkrnl::ordinal_{ORD_KE_QUERY_PERFORMANCE_COUNTER}"),
+            Arc::new(move |ctx, mem, _table| {
+                let elapsed = k.start_instant.elapsed();
+                let ticks = elapsed
+                    .as_secs()
+                    .saturating_mul(XBOX_PERF_FREQ_HZ)
+                    .saturating_add(
+                        u64::from(elapsed.subsec_nanos()).saturating_mul(XBOX_PERF_FREQ_HZ)
+                            / 1_000_000_000,
+                    );
+
+                let tick_va = k.ke_tick_count_va.load(Ordering::Relaxed);
+                if tick_va != 0 {
+                    mem.write_u32(tick_va, k.tick_count_ms())?;
+                }
+
+                let lo = ticks as u32;
+                let hi = (ticks >> 32) as u32;
+                return_with_abi(ctx, mem, Abi::Stdcall { stack_bytes: 0 }, lo)?;
+                ctx.edx = hi;
+                Ok(())
+            }),
+        );
+    }
+
+    // KeQueryPerformanceFrequency (127): stdcall(1) = 4 bytes
+    // Writes 3_375_000 (u64) to guest pointer argument if non-zero; also returns in EDX:EAX.
+    table.register_native_symbol(
+        format!("xboxkrnl::ordinal_{ORD_KE_QUERY_PERFORMANCE_FREQUENCY}"),
+        Arc::new(move |ctx, mem, _table| {
+            let out_ptr = read_stack_arg(ctx, mem, 0)?;
+            if out_ptr != 0 {
+                mem.write_u64(out_ptr, XBOX_PERF_FREQ_HZ)?;
+            }
+            let lo = XBOX_PERF_FREQ_HZ as u32;
+            let hi = (XBOX_PERF_FREQ_HZ >> 32) as u32;
+            return_with_abi(ctx, mem, Abi::Stdcall { stack_bytes: 4 }, lo)?;
+            ctx.edx = hi;
+            Ok(())
+        }),
+    );
+
+    // KeQuerySystemTime (128): stdcall(1) = 4 bytes
+    // Writes current 100ns FILETIME ticks (u64) to guest pointer argument.
+    table.register_native_symbol(
+        format!("xboxkrnl::ordinal_{ORD_KE_QUERY_SYSTEM_TIME}"),
+        Arc::new(move |ctx, mem, _table| {
+            let out_ptr = read_stack_arg(ctx, mem, 0)?;
+            if out_ptr != 0 {
+                let filetime = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|dur| {
+                        FILETIME_UNIX_EPOCH_OFFSET
+                            .saturating_add(dur.as_secs().saturating_mul(10_000_000))
+                            .saturating_add(u64::from(dur.subsec_nanos() / 100))
+                    })
+                    .unwrap_or(FILETIME_UNIX_EPOCH_OFFSET);
+                mem.write_u64(out_ptr, filetime)?;
+            }
+            return_with_abi(ctx, mem, Abi::Stdcall { stack_bytes: 4 }, 0)?;
+            Ok(())
+        }),
+    );
+
+    // HalReadSMCTrayState (49): stdcall(2) = 8 bytes
+    // (PULONG TrayState, PULONG TrayStateChangeCount) -> NTSTATUS
+    table.register_native_symbol(
+        format!("xboxkrnl::ordinal_{ORD_HAL_READ_SMC_TRAY_STATE}"),
+        Arc::new(move |ctx, mem, _table| {
+            let tray_state_ptr = read_stack_arg(ctx, mem, 0)?;
+            let change_count_ptr = read_stack_arg(ctx, mem, 1)?;
+            if tray_state_ptr != 0 {
+                mem.write_u32(tray_state_ptr, SMC_TRAY_CLOSED_MEDIA)?;
+            }
+            if change_count_ptr != 0 {
+                mem.write_u32(change_count_ptr, 0)?;
+            }
+            return_with_abi(ctx, mem, Abi::Stdcall { stack_bytes: 8 }, NTSTATUS_SUCCESS)?;
+            Ok(())
+        }),
+    );
+
+    // HalReturnToFirmware (40): stdcall(1) = 4 bytes -> halts guest cleanly
+    table.register_native_symbol(
+        format!("xboxkrnl::ordinal_{ORD_HAL_RETURN_TO_FIRMWARE}"),
+        Arc::new(move |_ctx, _mem, _table| Err(ExecTrap::Halted { exit_code: 0 })),
+    );
+
+    // AvGetSavedDataAddress (1): stdcall(0) -> saved framebuffer VA
+    {
+        let k = Arc::clone(&kernel);
+        table.register_native_symbol(
+            format!("xboxkrnl::ordinal_{ORD_AV_GET_SAVED_DATA_ADDRESS}"),
+            Arc::new(move |ctx, mem, _table| {
+                let fb_va = k.display_fb_va.load(Ordering::Relaxed);
+                return_with_abi(ctx, mem, Abi::Stdcall { stack_bytes: 0 }, fb_va)?;
+                Ok(())
+            }),
+        );
+    }
+
+    // AvSetSavedDataAddress (3): stdcall(1) = 4 bytes -> stores framebuffer VA
+    {
+        let k = Arc::clone(&kernel);
+        table.register_native_symbol(
+            format!("xboxkrnl::ordinal_{ORD_AV_SET_SAVED_DATA_ADDRESS}"),
+            Arc::new(move |ctx, mem, _table| {
+                let fb_va = read_stack_arg(ctx, mem, 0)?;
+                k.display_fb_va.store(fb_va, Ordering::Relaxed);
+                return_with_abi(ctx, mem, Abi::Stdcall { stack_bytes: 4 }, 0)?;
+                Ok(())
+            }),
+        );
+    }
+
+    // AvSendTVEncoderOption (2): stdcall(4) = 16 bytes
+    // (RegisterBase, Option, Param, PULONG Result) -> void
+    table.register_native_symbol(
+        format!("xboxkrnl::ordinal_{ORD_AV_SEND_TV_ENCODER_OPTION}"),
+        Arc::new(move |ctx, mem, _table| {
+            let result_ptr = read_stack_arg(ctx, mem, 3)?;
+            if result_ptr != 0 {
+                mem.write_u32(result_ptr, 0)?;
+            }
+            return_with_abi(ctx, mem, Abi::Stdcall { stack_bytes: 16 }, 0)?;
+            Ok(())
+        }),
+    );
+
+    // AvSetDisplayMode (4): stdcall(6) = 24 bytes
+    // (RegisterBase, Step, Mode, Format, Pitch, FrameBuffer) -> ULONG
+    {
+        let k = Arc::clone(&kernel);
+        table.register_native_symbol(
+            format!("xboxkrnl::ordinal_{ORD_AV_SET_DISPLAY_MODE}"),
+            Arc::new(move |ctx, mem, _table| {
+                let fb_va = read_stack_arg(ctx, mem, 5)?;
+                if fb_va != 0 {
+                    k.display_fb_va.store(fb_va, Ordering::Relaxed);
+                }
+                return_with_abi(ctx, mem, Abi::Stdcall { stack_bytes: 24 }, NTSTATUS_SUCCESS)?;
+                Ok(())
+            }),
+        );
+    }
+
+    // RtlInitAnsiString (289): stdcall(2) = 8 bytes
+    // (PANSI_STRING DestinationString, PCSZ SourceString) -> void
+    table.register_native_symbol(
+        format!("xboxkrnl::ordinal_{ORD_RTL_INIT_ANSI_STRING}"),
+        Arc::new(move |ctx, mem, _table| {
+            let dst_va = read_stack_arg(ctx, mem, 0)?;
+            let src_va = read_stack_arg(ctx, mem, 1)?;
+            if dst_va != 0 {
+                if src_va == 0 {
+                    mem.write_u16(dst_va, 0)?;
+                    mem.write_u16(dst_va + 2, 0)?;
+                    mem.write_u32(dst_va + 4, 0)?;
+                } else {
+                    let s = mem.read_cstring(src_va, MAX_ANSI_LEN)?;
+                    let len = s.len().min(MAX_ANSI_LEN) as u16;
+                    mem.write_u16(dst_va, len)?;
+                    mem.write_u16(dst_va + 2, len.saturating_add(1))?;
+                    mem.write_u32(dst_va + 4, src_va)?;
+                }
+            }
+            return_with_abi(ctx, mem, Abi::Stdcall { stack_bytes: 8 }, 0)?;
+            Ok(())
+        }),
+    );
+
+    // RtlAnsiStringToUnicodeString (260): stdcall(3) = 12 bytes
+    // (PUNICODE_STRING Destination, PCANSI_STRING Source, BOOLEAN AllocateDestinationString) -> NTSTATUS
+    {
+        let k = Arc::clone(&kernel);
+        table.register_native_symbol(
+            format!("xboxkrnl::ordinal_{ORD_RTL_ANSI_STRING_TO_UNICODE_STRING}"),
+            Arc::new(move |ctx, mem, _table| {
+                let dst_va = read_stack_arg(ctx, mem, 0)?;
+                let src_va = read_stack_arg(ctx, mem, 1)?;
+                let allocate = (read_stack_arg(ctx, mem, 2)? & 0xFF) != 0;
+
+                let status = if dst_va == 0 || src_va == 0 {
+                    NTSTATUS_INVALID_PARAMETER
+                } else {
+                    let src_len = mem.read_u16(src_va)? as usize;
+                    let src_buf = mem.read_u32(src_va + 4)?;
+                    let mut src_bytes = vec![0u8; src_len];
+                    if src_len > 0 && src_buf != 0 {
+                        mem.read_bytes(src_buf, &mut src_bytes)?;
+                    }
+
+                    let byte_len = src_len * 2;
+                    let needed = byte_len + 2;
+
+                    if allocate {
+                        let Some(buf_va) = k
+                            .allocator
+                            .lock()
+                            .unwrap()
+                            .alloc(needed as u32, POOL_ALLOC_ALIGN)
+                        else {
+                            return_with_abi(
+                                ctx,
+                                mem,
+                                Abi::Stdcall { stack_bytes: 12 },
+                                NTSTATUS_NO_MEMORY,
+                            )?;
+                            return Ok(());
+                        };
+                        mem.set_permissions(buf_va, needed, PagePerm::READ | PagePerm::WRITE);
+                        for (i, &b) in src_bytes.iter().enumerate() {
+                            mem.write_u16(buf_va + (i as u32) * 2, u16::from(b))?;
+                        }
+                        mem.write_u16(buf_va + byte_len as u32, 0)?;
+                        mem.write_u16(dst_va, byte_len as u16)?;
+                        mem.write_u16(dst_va + 2, needed as u16)?;
+                        mem.write_u32(dst_va + 4, buf_va)?;
+                        NTSTATUS_SUCCESS
+                    } else {
+                        let dst_max = mem.read_u16(dst_va + 2)? as usize;
+                        let dst_buf = mem.read_u32(dst_va + 4)?;
+                        if dst_buf == 0 {
+                            NTSTATUS_INVALID_PARAMETER
+                        } else if dst_max < byte_len {
+                            NTSTATUS_BUFFER_TOO_SMALL
+                        } else {
+                            for (i, &b) in src_bytes.iter().enumerate() {
+                                mem.write_u16(dst_buf + (i as u32) * 2, u16::from(b))?;
+                            }
+                            if dst_max >= needed {
+                                mem.write_u16(dst_buf + byte_len as u32, 0)?;
+                            }
+                            mem.write_u16(dst_va, byte_len as u16)?;
+                            NTSTATUS_SUCCESS
+                        }
+                    }
+                };
+                return_with_abi(ctx, mem, Abi::Stdcall { stack_bytes: 12 }, status)?;
+                Ok(())
+            }),
+        );
+    }
+
+    // RtlUnicodeStringToAnsiString (308): stdcall(3) = 12 bytes
+    // (PANSI_STRING Destination, PCUNICODE_STRING Source, BOOLEAN AllocateDestinationString) -> NTSTATUS
+    {
+        let k = Arc::clone(&kernel);
+        table.register_native_symbol(
+            format!("xboxkrnl::ordinal_{ORD_RTL_UNICODE_STRING_TO_ANSI_STRING}"),
+            Arc::new(move |ctx, mem, _table| {
+                let dst_va = read_stack_arg(ctx, mem, 0)?;
+                let src_va = read_stack_arg(ctx, mem, 1)?;
+                let allocate = (read_stack_arg(ctx, mem, 2)? & 0xFF) != 0;
+
+                let status = if dst_va == 0 || src_va == 0 {
+                    NTSTATUS_INVALID_PARAMETER
+                } else {
+                    let src_byte_len = mem.read_u16(src_va)? as usize;
+                    let src_buf = mem.read_u32(src_va + 4)?;
+                    let char_count = src_byte_len / 2;
+                    let mut ansi_bytes = Vec::with_capacity(char_count);
+                    if char_count > 0 && src_buf != 0 {
+                        for i in 0..char_count {
+                            let unit = mem.read_u16(src_buf + (i as u32) * 2)?;
+                            let b = if unit <= 0xFF { unit as u8 } else { b'?' };
+                            ansi_bytes.push(b);
+                        }
+                    }
+
+                    let needed = char_count + 1;
+                    if allocate {
+                        let Some(buf_va) = k
+                            .allocator
+                            .lock()
+                            .unwrap()
+                            .alloc(needed as u32, POOL_ALLOC_ALIGN)
+                        else {
+                            return_with_abi(
+                                ctx,
+                                mem,
+                                Abi::Stdcall { stack_bytes: 12 },
+                                NTSTATUS_NO_MEMORY,
+                            )?;
+                            return Ok(());
+                        };
+                        mem.set_permissions(buf_va, needed, PagePerm::READ | PagePerm::WRITE);
+                        if !ansi_bytes.is_empty() {
+                            mem.write_bytes(buf_va, &ansi_bytes)?;
+                        }
+                        mem.write_u8(buf_va + char_count as u32, 0)?;
+                        mem.write_u16(dst_va, char_count as u16)?;
+                        mem.write_u16(dst_va + 2, needed as u16)?;
+                        mem.write_u32(dst_va + 4, buf_va)?;
+                        NTSTATUS_SUCCESS
+                    } else {
+                        let dst_max = mem.read_u16(dst_va + 2)? as usize;
+                        let dst_buf = mem.read_u32(dst_va + 4)?;
+                        if dst_buf == 0 {
+                            NTSTATUS_INVALID_PARAMETER
+                        } else if dst_max < char_count {
+                            NTSTATUS_BUFFER_TOO_SMALL
+                        } else {
+                            if !ansi_bytes.is_empty() {
+                                mem.write_bytes(dst_buf, &ansi_bytes)?;
+                            }
+                            if dst_max >= needed {
+                                mem.write_u8(dst_buf + char_count as u32, 0)?;
+                            }
+                            mem.write_u16(dst_va, char_count as u16)?;
+                            NTSTATUS_SUCCESS
+                        }
+                    }
+                };
+                return_with_abi(ctx, mem, Abi::Stdcall { stack_bytes: 12 }, status)?;
+                Ok(())
+            }),
+        );
+    }
+
+    // RtlFreeUnicodeString (286): stdcall(1) = 4 bytes
+    // (PUNICODE_STRING UnicodeString) -> void
+    {
+        let k = Arc::clone(&kernel);
+        table.register_native_symbol(
+            format!("xboxkrnl::ordinal_{ORD_RTL_FREE_UNICODE_STRING}"),
+            Arc::new(move |ctx, mem, _table| {
+                let ustr_va = read_stack_arg(ctx, mem, 0)?;
+                if ustr_va != 0 {
+                    let buf_va = mem.read_u32(ustr_va + 4)?;
+                    if buf_va != 0 {
+                        k.allocator.lock().unwrap().free(buf_va);
+                    }
+                    mem.write_u16(ustr_va, 0)?;
+                    mem.write_u16(ustr_va + 2, 0)?;
+                    mem.write_u32(ustr_va + 4, 0)?;
+                }
+                return_with_abi(ctx, mem, Abi::Stdcall { stack_bytes: 4 }, 0)?;
+                Ok(())
+            }),
+        );
+    }
+
+    // RtlNtStatusToDosError (301): stdcall(1) = 4 bytes
+    // (NTSTATUS Status) -> ULONG DOS error code
+    table.register_native_symbol(
+        format!("xboxkrnl::ordinal_{ORD_RTL_NT_STATUS_TO_DOS_ERROR}"),
+        Arc::new(move |ctx, mem, _table| {
+            let status = read_stack_arg(ctx, mem, 0)?;
+            let dos_err = match status {
+                NTSTATUS_SUCCESS => 0,
+                NTSTATUS_INVALID_HANDLE => 6,
+                NTSTATUS_INVALID_PARAMETER => 87,
+                NTSTATUS_NO_MEMORY => 14,
+                NTSTATUS_OBJECT_NAME_NOT_FOUND | NTSTATUS_NO_SUCH_FILE => 2,
+                NTSTATUS_OBJECT_NAME_COLLISION => 183,
+                NTSTATUS_ACCESS_DENIED => 5,
+                NTSTATUS_END_OF_FILE => 38,
+                NTSTATUS_BUFFER_TOO_SMALL => 122,
+                _ => 317,
+            };
+            return_with_abi(ctx, mem, Abi::Stdcall { stack_bytes: 4 }, dos_err)?;
+            Ok(())
+        }),
+    );
+
+    // RtlUnwind (312): stdcall(4) = 16 bytes -> minimal no-op stub
+    table.register_native_symbol(
+        format!("xboxkrnl::ordinal_{ORD_RTL_UNWIND}"),
+        Arc::new(move |ctx, mem, _table| {
+            return_with_abi(ctx, mem, Abi::Stdcall { stack_bytes: 16 }, 0)?;
+            Ok(())
+        }),
+    );
+
+    // DbgPrint (8): cdecl -> returns NTSTATUS_SUCCESS
+    table.register_native_symbol(
+        format!("xboxkrnl::ordinal_{ORD_DBG_PRINT}"),
+        Arc::new(move |ctx, mem, _table| {
+            let _fmt_va = read_stack_arg(ctx, mem, 0)?;
+            return_with_abi(ctx, mem, Abi::Cdecl, NTSTATUS_SUCCESS)?;
+            Ok(())
+        }),
+    );
+
+    // ExAllocatePool (14): stdcall(1) = 4 bytes -> guest VA or 0
+    {
+        let k = Arc::clone(&kernel);
+        table.register_native_symbol(
+            format!("xboxkrnl::ordinal_{ORD_EX_ALLOCATE_POOL}"),
+            Arc::new(move |ctx, mem, _table| {
+                let size = read_stack_arg(ctx, mem, 0)?;
+                let va = alloc_pool_block(&k, mem, size);
+                return_with_abi(ctx, mem, Abi::Stdcall { stack_bytes: 4 }, va)?;
+                Ok(())
+            }),
+        );
+    }
+
+    // ExAllocatePoolWithTag (15): stdcall(2) = 8 bytes -> guest VA or 0
+    {
+        let k = Arc::clone(&kernel);
+        table.register_native_symbol(
+            format!("xboxkrnl::ordinal_{ORD_EX_ALLOCATE_POOL_WITH_TAG}"),
+            Arc::new(move |ctx, mem, _table| {
+                let size = read_stack_arg(ctx, mem, 0)?;
+                let _tag = read_stack_arg(ctx, mem, 1)?;
+                let va = alloc_pool_block(&k, mem, size);
+                return_with_abi(ctx, mem, Abi::Stdcall { stack_bytes: 8 }, va)?;
+                Ok(())
+            }),
+        );
+    }
+
+    // ExFreePool (17): stdcall(1) = 4 bytes -> void
+    {
+        let k = Arc::clone(&kernel);
+        table.register_native_symbol(
+            format!("xboxkrnl::ordinal_{ORD_EX_FREE_POOL}"),
+            Arc::new(move |ctx, mem, _table| {
+                let ptr = read_stack_arg(ctx, mem, 0)?;
+                if ptr != 0 {
+                    k.allocator.lock().unwrap().free(ptr);
+                }
+                return_with_abi(ctx, mem, Abi::Stdcall { stack_bytes: 4 }, 0)?;
+                Ok(())
+            }),
+        );
+    }
+
+    // PhyGetLinkState (252): stdcall(1) = 4 bytes -> 0 (offline / cable unplugged)
+    table.register_native_symbol(
+        format!("xboxkrnl::ordinal_{ORD_PHY_GET_LINK_STATE}"),
+        Arc::new(move |ctx, mem, _table| {
+            return_with_abi(ctx, mem, Abi::Stdcall { stack_bytes: 4 }, 0)?;
+            Ok(())
+        }),
+    );
+}
+
+/// Registers intentional offline stubs returning `0` for every `xonline::*`
+/// and `xnet::*` entry present in `manifest`.
+pub fn register_offline_network_stubs(table: &mut DispatchTable, manifest: &SymbolManifest) {
+    for sym in &manifest.symbols {
+        if sym.key.starts_with("xonline::") || sym.key.starts_with("xnet::") {
+            table.register_intentional_stub(sym.key.clone(), sym.abi, 0);
+        }
+    }
+}
+
+fn alloc_pool_block(kernel: &XboxKernelState, mem: &b3_runtime::GuestMemory, size: u32) -> u32 {
+    let Some(va) = kernel
+        .allocator
+        .lock()
+        .unwrap()
+        .alloc(size, POOL_ALLOC_ALIGN)
+    else {
+        return 0;
+    };
+    mem.set_permissions(va, size as usize, PagePerm::READ | PagePerm::WRITE);
+    va
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use b3_runtime::{CpuContext, DefaultMode, GuestMemory, SymbolDef};
+    use b3_xiso::VirtualFileSystem;
+
+    #[test]
+    fn timers_ansi_strings_tray_state_and_unimplemented_ordinal_trap_work() {
+        let mem = GuestMemory::new();
+        let vfs = Arc::new(VirtualFileSystem::new());
+        let kernel = Arc::new(XboxKernelState::new(vfs));
+        let mut table = DispatchTable::new();
+        register(&mut table, Arc::clone(&kernel));
+
+        // Seed KeTickCount export slot in guest memory.
+        let scratch = 0x0080_0000;
+        let tick_va = scratch + 0x0000;
+        mem.write_u32(tick_va, 0xDEAD_BEEF).unwrap();
+        kernel.ke_tick_count_va.store(tick_va, Ordering::Relaxed);
+
+        let thunk_perf_ctr = table.alloc_synthetic_thunk("xboxkrnl::ordinal_126");
+        let thunk_perf_freq = table.alloc_synthetic_thunk("xboxkrnl::ordinal_127");
+        let thunk_sys_time = table.alloc_synthetic_thunk("xboxkrnl::ordinal_128");
+        let thunk_tray = table.alloc_synthetic_thunk("xboxkrnl::ordinal_49");
+        let thunk_halt = table.alloc_synthetic_thunk("xboxkrnl::ordinal_40");
+        let thunk_av_get = table.alloc_synthetic_thunk("xboxkrnl::ordinal_1");
+        let thunk_av_tv = table.alloc_synthetic_thunk("xboxkrnl::ordinal_2");
+        let thunk_av_set = table.alloc_synthetic_thunk("xboxkrnl::ordinal_3");
+        let thunk_av_mode = table.alloc_synthetic_thunk("xboxkrnl::ordinal_4");
+        let thunk_dbg = table.alloc_synthetic_thunk("xboxkrnl::ordinal_8");
+        let thunk_ex_alloc = table.alloc_synthetic_thunk("xboxkrnl::ordinal_14");
+        let thunk_ex_alloc_tag = table.alloc_synthetic_thunk("xboxkrnl::ordinal_15");
+        let thunk_ex_free = table.alloc_synthetic_thunk("xboxkrnl::ordinal_17");
+        let thunk_phy = table.alloc_synthetic_thunk("xboxkrnl::ordinal_252");
+        let thunk_a2u = table.alloc_synthetic_thunk("xboxkrnl::ordinal_260");
+        let thunk_free_u = table.alloc_synthetic_thunk("xboxkrnl::ordinal_286");
+        let thunk_init_ansi = table.alloc_synthetic_thunk("xboxkrnl::ordinal_289");
+        let thunk_nt_to_dos = table.alloc_synthetic_thunk("xboxkrnl::ordinal_301");
+        let thunk_u2a = table.alloc_synthetic_thunk("xboxkrnl::ordinal_308");
+        let thunk_unwind = table.alloc_synthetic_thunk("xboxkrnl::ordinal_312");
+        let thunk_unimpl = table.alloc_synthetic_thunk("xboxkrnl::ordinal_999");
+
+        let mut ctx = CpuContext::new(0, 0x0090_0000);
+
+        // KeQueryPerformanceFrequency writes 3_375_000 (u64).
+        let freq_va = scratch + 0x0010;
+        table
+            .call_guest(
+                &mut ctx,
+                &mem,
+                Abi::Stdcall { stack_bytes: 4 },
+                thunk_perf_freq,
+                &[freq_va],
+            )
+            .unwrap();
+        assert_eq!(mem.read_u64(freq_va).unwrap(), XBOX_PERF_FREQ_HZ);
+
+        // KeQueryPerformanceCounter is monotonic and updates KeTickCount.
+        let t1_lo = table
+            .call_guest(
+                &mut ctx,
+                &mem,
+                Abi::Stdcall { stack_bytes: 0 },
+                thunk_perf_ctr,
+                &[],
+            )
+            .unwrap();
+        let t1 = (u64::from(ctx.edx) << 32) | u64::from(t1_lo);
+        let tick_after = mem.read_u32(tick_va).unwrap();
+        assert_ne!(tick_after, 0xDEAD_BEEF);
+
+        let t2_lo = table
+            .call_guest(
+                &mut ctx,
+                &mem,
+                Abi::Stdcall { stack_bytes: 0 },
+                thunk_perf_ctr,
+                &[],
+            )
+            .unwrap();
+        let t2 = (u64::from(ctx.edx) << 32) | u64::from(t2_lo);
+        assert!(t2 >= t1);
+
+        // KeQuerySystemTime writes a FILETIME >= Unix epoch offset.
+        let ft_va = scratch + 0x0020;
+        table
+            .call_guest(
+                &mut ctx,
+                &mem,
+                Abi::Stdcall { stack_bytes: 4 },
+                thunk_sys_time,
+                &[ft_va],
+            )
+            .unwrap();
+        assert!(mem.read_u64(ft_va).unwrap() >= FILETIME_UNIX_EPOCH_OFFSET);
+
+        // HalReadSMCTrayState writes 0x60 (closed tray with game disc).
+        let tray_va = scratch + 0x0030;
+        let change_va = scratch + 0x0034;
+        mem.write_u32(change_va, 7).unwrap();
+        let st = table
+            .call_guest(
+                &mut ctx,
+                &mem,
+                Abi::Stdcall { stack_bytes: 8 },
+                thunk_tray,
+                &[tray_va, change_va],
+            )
+            .unwrap();
+        assert_eq!(st, NTSTATUS_SUCCESS);
+        assert_eq!(mem.read_u32(tray_va).unwrap(), SMC_TRAY_CLOSED_MEDIA);
+        assert_eq!(mem.read_u32(change_va).unwrap(), 0);
+
+        // AV saved address / display mode / TV encoder option.
+        table
+            .call_guest(
+                &mut ctx,
+                &mem,
+                Abi::Stdcall { stack_bytes: 4 },
+                thunk_av_set,
+                &[0x0300_0000],
+            )
+            .unwrap();
+        assert_eq!(
+            table
+                .call_guest(
+                    &mut ctx,
+                    &mem,
+                    Abi::Stdcall { stack_bytes: 0 },
+                    thunk_av_get,
+                    &[],
+                )
+                .unwrap(),
+            0x0300_0000
+        );
+        let tv_res_va = scratch + 0x0040;
+        mem.write_u32(tv_res_va, 0xFFFF).unwrap();
+        table
+            .call_guest(
+                &mut ctx,
+                &mem,
+                Abi::Stdcall { stack_bytes: 16 },
+                thunk_av_tv,
+                &[0, 1, 2, tv_res_va],
+            )
+            .unwrap();
+        assert_eq!(mem.read_u32(tv_res_va).unwrap(), 0);
+        let mode_st = table
+            .call_guest(
+                &mut ctx,
+                &mem,
+                Abi::Stdcall { stack_bytes: 24 },
+                thunk_av_mode,
+                &[0, 0, 1, 2, 2560, 0x0400_0000],
+            )
+            .unwrap();
+        assert_eq!(mode_st, NTSTATUS_SUCCESS);
+        assert_eq!(
+            table
+                .call_guest(
+                    &mut ctx,
+                    &mem,
+                    Abi::Stdcall { stack_bytes: 0 },
+                    thunk_av_get,
+                    &[],
+                )
+                .unwrap(),
+            0x0400_0000
+        );
+
+        // RtlInitAnsiString + ANSI <-> Unicode round-trip + RtlFreeUnicodeString.
+        let cstr_va = scratch + 0x0100;
+        let ansi_va = scratch + 0x0120;
+        let uni_va = scratch + 0x0130;
+        let ansi2_va = scratch + 0x0140;
+        mem.write_bytes(cstr_va, b"Burnout3\0").unwrap();
+
+        table
+            .call_guest(
+                &mut ctx,
+                &mem,
+                Abi::Stdcall { stack_bytes: 8 },
+                thunk_init_ansi,
+                &[ansi_va, cstr_va],
+            )
+            .unwrap();
+        assert_eq!(mem.read_u16(ansi_va).unwrap(), 8);
+        assert_eq!(mem.read_u16(ansi_va + 2).unwrap(), 9);
+        assert_eq!(mem.read_u32(ansi_va + 4).unwrap(), cstr_va);
+
+        let a2u_st = table
+            .call_guest(
+                &mut ctx,
+                &mem,
+                Abi::Stdcall { stack_bytes: 12 },
+                thunk_a2u,
+                &[uni_va, ansi_va, 1],
+            )
+            .unwrap();
+        assert_eq!(a2u_st, NTSTATUS_SUCCESS);
+        assert_eq!(mem.read_u16(uni_va).unwrap(), 16);
+        assert_eq!(mem.read_u16(uni_va + 2).unwrap(), 18);
+        let uni_buf = mem.read_u32(uni_va + 4).unwrap();
+        assert_ne!(uni_buf, 0);
+
+        let u2a_st = table
+            .call_guest(
+                &mut ctx,
+                &mem,
+                Abi::Stdcall { stack_bytes: 12 },
+                thunk_u2a,
+                &[ansi2_va, uni_va, 1],
+            )
+            .unwrap();
+        assert_eq!(u2a_st, NTSTATUS_SUCCESS);
+        let ansi2_buf = mem.read_u32(ansi2_va + 4).unwrap();
+        assert_eq!(mem.read_cstring(ansi2_buf, 32).unwrap(), "Burnout3");
+
+        table
+            .call_guest(
+                &mut ctx,
+                &mem,
+                Abi::Stdcall { stack_bytes: 4 },
+                thunk_free_u,
+                &[uni_va],
+            )
+            .unwrap();
+        assert_eq!(mem.read_u16(uni_va).unwrap(), 0);
+        assert_eq!(mem.read_u32(uni_va + 4).unwrap(), 0);
+
+        // RtlNtStatusToDosError, RtlUnwind, DbgPrint.
+        assert_eq!(
+            table
+                .call_guest(
+                    &mut ctx,
+                    &mem,
+                    Abi::Stdcall { stack_bytes: 4 },
+                    thunk_nt_to_dos,
+                    &[NTSTATUS_OBJECT_NAME_NOT_FOUND],
+                )
+                .unwrap(),
+            2
+        );
+        table
+            .call_guest(
+                &mut ctx,
+                &mem,
+                Abi::Stdcall { stack_bytes: 16 },
+                thunk_unwind,
+                &[0, 0, 0, 0],
+            )
+            .unwrap();
+        assert_eq!(
+            table
+                .call_guest(&mut ctx, &mem, Abi::Cdecl, thunk_dbg, &[cstr_va])
+                .unwrap(),
+            NTSTATUS_SUCCESS
+        );
+
+        // ExAllocatePool, ExAllocatePoolWithTag, ExFreePool.
+        let p1 = table
+            .call_guest(
+                &mut ctx,
+                &mem,
+                Abi::Stdcall { stack_bytes: 4 },
+                thunk_ex_alloc,
+                &[64],
+            )
+            .unwrap();
+        assert_ne!(p1, 0);
+        mem.write_u32(p1, 0xCAFE_BABE).unwrap();
+        let p2 = table
+            .call_guest(
+                &mut ctx,
+                &mem,
+                Abi::Stdcall { stack_bytes: 8 },
+                thunk_ex_alloc_tag,
+                &[128, 0x5441_4731],
+            )
+            .unwrap();
+        assert_ne!(p2, 0);
+        assert_ne!(p1, p2);
+        table
+            .call_guest(
+                &mut ctx,
+                &mem,
+                Abi::Stdcall { stack_bytes: 4 },
+                thunk_ex_free,
+                &[p1],
+            )
+            .unwrap();
+        table
+            .call_guest(
+                &mut ctx,
+                &mem,
+                Abi::Stdcall { stack_bytes: 4 },
+                thunk_ex_free,
+                &[p2],
+            )
+            .unwrap();
+
+        // PhyGetLinkState returns 0 (offline).
+        assert_eq!(
+            table
+                .call_guest(
+                    &mut ctx,
+                    &mem,
+                    Abi::Stdcall { stack_bytes: 4 },
+                    thunk_phy,
+                    &[1],
+                )
+                .unwrap(),
+            0
+        );
+
+        // register_offline_network_stubs binds xonline::* / xnet::* as IntentionalStub returning 0.
+        let manifest = SymbolManifest {
+            symbols: vec![
+                SymbolDef {
+                    key: "xonline::XOnlineStartup".into(),
+                    va: 0x0050_0000,
+                    size: 4,
+                    module: "xonline".into(),
+                    abi: Abi::Stdcall { stack_bytes: 4 },
+                    default_mode: DefaultMode::TrapStub,
+                },
+                SymbolDef {
+                    key: "xnet::XNetStartup".into(),
+                    va: 0x0050_0010,
+                    size: 4,
+                    module: "xnet".into(),
+                    abi: Abi::Stdcall { stack_bytes: 4 },
+                    default_mode: DefaultMode::TrapStub,
+                },
+            ],
+        };
+        register_offline_network_stubs(&mut table, &manifest);
+        table.bind_manifest(&manifest);
+        assert_eq!(
+            table
+                .call_guest(
+                    &mut ctx,
+                    &mem,
+                    Abi::Stdcall { stack_bytes: 4 },
+                    0x0050_0000,
+                    &[0],
+                )
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            table
+                .call_guest(
+                    &mut ctx,
+                    &mem,
+                    Abi::Stdcall { stack_bytes: 4 },
+                    0x0050_0010,
+                    &[0],
+                )
+                .unwrap(),
+            0
+        );
+
+        // HalReturnToFirmware traps with ExecTrap::Halted { exit_code: 0 }.
+        let halt_err = table
+            .call_guest(
+                &mut ctx,
+                &mem,
+                Abi::Stdcall { stack_bytes: 4 },
+                thunk_halt,
+                &[0],
+            )
+            .unwrap_err();
+        assert!(matches!(halt_err, ExecTrap::Halted { exit_code: 0 }));
+
+        // Unimplemented ordinal traps with ExecTrap::UnimplementedShim.
+        let unimpl_err = table
+            .call_guest(
+                &mut ctx,
+                &mem,
+                Abi::Stdcall { stack_bytes: 0 },
+                thunk_unimpl,
+                &[],
+            )
+            .unwrap_err();
+        match unimpl_err {
+            ExecTrap::UnimplementedShim(report) => {
+                assert_eq!(report.symbol_key, "xboxkrnl::ordinal_999");
+            }
+            other => panic!("expected UnimplementedShim, got {other:?}"),
+        }
+    }
+}

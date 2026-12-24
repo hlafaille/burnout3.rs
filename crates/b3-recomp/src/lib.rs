@@ -4,8 +4,10 @@ use std::fmt;
 
 pub mod fpu_sse;
 pub mod lifter;
+pub mod shard_gen;
 
 pub use lifter::lift_function_to_rust;
+pub use shard_gen::emit_sharded_workspace;
 
 /// Error returned when static lifting cannot proceed.
 #[derive(Clone, Debug, PartialEq, Eq)]

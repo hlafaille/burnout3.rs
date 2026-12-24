@@ -105,6 +105,7 @@ dependencies = [
  "b3-oracle",
  "b3-platform",
  "b3-runtime",
+ "glam",
 ]
 
 [[package]]

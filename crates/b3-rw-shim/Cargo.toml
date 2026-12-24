@@ -9,3 +9,4 @@ b3-runtime = { workspace = true }
 b3-gpu-bridge = { workspace = true }
 b3-platform = { workspace = true }
 b3-oracle = { workspace = true }
+glam = { workspace = true }
