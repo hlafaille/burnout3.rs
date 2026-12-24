@@ -108,10 +108,13 @@ fn run() -> Result<ExitCode> {
     vfs.mount_d_iso(&args.iso_path)
         .with_context(|| format!("failed to mount ISO into VFS: {}", args.iso_path.display()))?;
     let t_dir = PathBuf::from("target/xbox-fs/T");
+    let u_dir = PathBuf::from("target/xbox-fs/U");
     let z_dir = PathBuf::from("target/xbox-fs/Z");
     let _ = std::fs::create_dir_all(&t_dir);
+    let _ = std::fs::create_dir_all(&u_dir);
     let _ = std::fs::create_dir_all(&z_dir);
     let _ = vfs.mount_t_dir(&t_dir);
+    let _ = vfs.mount_u_dir(&u_dir);
     let _ = vfs.mount_z_dir(&z_dir);
     let vfs = Arc::new(vfs);
 

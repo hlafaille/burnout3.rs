@@ -293,6 +293,28 @@ impl VirtualFileSystem {
         Ok(())
     }
 
+    pub fn create_dir(&self, xbox_path: &str) -> Result<(), XisoError> {
+        let (drive, rel) = normalize_xbox_path(xbox_path)
+            .ok_or_else(|| XisoError::EntryNotFound(xbox_path.to_string()))?;
+        if drive == 'D' {
+            return Err(XisoError::Io(Error::new(
+                ErrorKind::PermissionDenied,
+                "D:\\ is read-only",
+            )));
+        }
+        let root = self
+            .writable_dir(drive)
+            .ok_or_else(|| XisoError::EntryNotFound(xbox_path.to_string()))?;
+        let host_path = if rel.is_empty() {
+            root.to_path_buf()
+        } else {
+            resolve_host_path(root, &rel, false)
+                .ok_or_else(|| XisoError::EntryNotFound(xbox_path.to_string()))?
+        };
+        fs::create_dir_all(host_path)?;
+        Ok(())
+    }
+
     pub fn write_range(&self, xbox_path: &str, offset: u64, data: &[u8]) -> Result<(), XisoError> {
         let host_path = self.resolve_writable_target(xbox_path)?;
         if let Some(parent) = host_path.parent() {

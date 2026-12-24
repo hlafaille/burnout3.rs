@@ -193,8 +193,10 @@ fn signal_optional_event(kernel: &XboxKernelState, event_handle: u32) {
 fn is_writable_drive(path: &str) -> bool {
     let upper = path.to_ascii_uppercase();
     upper.starts_with("T:")
+        || upper.starts_with("U:")
         || upper.starts_with("Z:")
         || upper.starts_with(r"\??\T:")
+        || upper.starts_with(r"\??\U:")
         || upper.starts_with(r"\??\Z:")
 }
 
@@ -328,6 +330,10 @@ fn open_or_create_file(
                 }
                 (kernel.vfs.is_dir(&resolved), FILE_OPENED)
             } else if wants_dir {
+                if kernel.vfs.create_dir(&resolved).is_err() {
+                    write_io_status_block(mem, iosb_va, NTSTATUS_ACCESS_DENIED, 0)?;
+                    return Ok(NTSTATUS_ACCESS_DENIED);
+                }
                 (true, FILE_CREATED)
             } else {
                 if kernel.vfs.write_all(&resolved, &[]).is_err() {
@@ -349,6 +355,10 @@ fn open_or_create_file(
                 )?;
                 return Ok(NTSTATUS_OBJECT_NAME_NOT_FOUND);
             } else if wants_dir {
+                if kernel.vfs.create_dir(&resolved).is_err() {
+                    write_io_status_block(mem, iosb_va, NTSTATUS_ACCESS_DENIED, 0)?;
+                    return Ok(NTSTATUS_ACCESS_DENIED);
+                }
                 (true, FILE_CREATED)
             } else {
                 if kernel.vfs.write_all(&resolved, &[]).is_err() {
@@ -380,6 +390,10 @@ fn open_or_create_file(
                 }
                 (kernel.vfs.is_dir(&resolved), FILE_OPENED)
             } else if wants_dir {
+                if kernel.vfs.create_dir(&resolved).is_err() {
+                    write_io_status_block(mem, iosb_va, NTSTATUS_ACCESS_DENIED, 0)?;
+                    return Ok(NTSTATUS_ACCESS_DENIED);
+                }
                 (true, info_code)
             } else {
                 if kernel.vfs.write_all(&resolved, &[]).is_err() {
@@ -1688,6 +1702,100 @@ mod tests {
             )
             .unwrap();
         assert_eq!(st, NTSTATUS_NO_MORE_FILES);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn u_drive_allows_creating_directories_and_writing_saves() {
+        let tmp = make_temp_dir("io_vfs_u_drive");
+        let u_dir = tmp.join("u");
+
+        let mut vfs = VirtualFileSystem::new();
+        vfs.mount_u_dir(&u_dir).unwrap();
+
+        let kernel = Arc::new(XboxKernelState::new(Arc::new(vfs)));
+        let mut table = DispatchTable::new();
+        register(&mut table, Arc::clone(&kernel));
+
+        let mem = GuestMemory::new();
+        let scratch: u32 = 0x0080_0000;
+        mem.set_permissions(scratch, 0x4000, PagePerm::READ | PagePerm::WRITE);
+        let mut ctx = CpuContext::new(0, 0x0090_0000);
+
+        let fn_create = alloc_ord(&mut table, ORD_NT_CREATE_FILE);
+        let fn_write = alloc_ord(&mut table, ORD_NT_WRITE_FILE);
+        let fn_close = alloc_ord(&mut table, ORD_NT_CLOSE);
+
+        let handle_ptr = scratch;
+        let iosb_ptr = scratch + 0x10;
+        let oa_ptr = scratch + 0x20;
+        let ansi_ptr = scratch + 0x40;
+        let str_buf = scratch + 0x60;
+        let io_buf = scratch + 0x100;
+
+        // 1. Create a save subdirectory on U:\ with FILE_DIRECTORY_FILE.
+        write_ansi_string(&mem, ansi_ptr, str_buf, r"\??\U:\Profile0");
+        write_object_attributes(&mem, oa_ptr, 0, ansi_ptr);
+        let st = table
+            .call_guest(
+                &mut ctx,
+                &mem,
+                Abi::Stdcall { stack_bytes: 36 },
+                fn_create,
+                &[
+                    handle_ptr,
+                    0,
+                    oa_ptr,
+                    iosb_ptr,
+                    0,
+                    0,
+                    0,
+                    FILE_OPEN_IF,
+                    FILE_DIRECTORY_FILE,
+                ],
+            )
+            .unwrap();
+        assert_eq!(st, NTSTATUS_SUCCESS);
+        assert!(u_dir.join("profile0").is_dir());
+        let dir_handle = mem.read_u32(handle_ptr).unwrap();
+        table
+            .call_guest(
+                &mut ctx,
+                &mem,
+                Abi::Stdcall { stack_bytes: 4 },
+                fn_close,
+                &[dir_handle],
+            )
+            .unwrap();
+
+        // 2. Create and write a save file inside U:\Profile0\.
+        write_ansi_string(&mem, ansi_ptr, str_buf, r"\??\U:\Profile0\profile.dat");
+        write_object_attributes(&mem, oa_ptr, 0, ansi_ptr);
+        let st = table
+            .call_guest(
+                &mut ctx,
+                &mem,
+                Abi::Stdcall { stack_bytes: 36 },
+                fn_create,
+                &[handle_ptr, 0, oa_ptr, iosb_ptr, 0, 0, 0, FILE_CREATE, 0],
+            )
+            .unwrap();
+        assert_eq!(st, NTSTATUS_SUCCESS);
+        let file_handle = mem.read_u32(handle_ptr).unwrap();
+
+        mem.write_bytes(io_buf, b"B3SAVE").unwrap();
+        let st = table
+            .call_guest(
+                &mut ctx,
+                &mem,
+                Abi::Stdcall { stack_bytes: 32 },
+                fn_write,
+                &[file_handle, 0, 0, 0, iosb_ptr, io_buf, 6, 0],
+            )
+            .unwrap();
+        assert_eq!(st, NTSTATUS_SUCCESS);
+        assert_eq!(fs::read(u_dir.join("profile0/profile.dat")).unwrap(), b"B3SAVE");
 
         let _ = fs::remove_dir_all(&tmp);
     }
