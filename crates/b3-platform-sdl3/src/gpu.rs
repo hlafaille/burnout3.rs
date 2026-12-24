@@ -161,6 +161,25 @@ impl Sdl3GpuDevice {
     }
 }
 
+/// Computes a centered letterbox/pillarbox viewport rectangle `(x, y, w, h)`
+/// that fits `target_aspect` (`width / height`) inside a swapchain of `(sw_w, sw_h)` pixels.
+pub fn compute_aspect_fit_viewport(sw_w: u32, sw_h: u32, target_aspect: f32) -> (f32, f32, f32, f32) {
+    let fw = sw_w.max(1) as f32;
+    let fh = sw_h.max(1) as f32;
+    let aspect = target_aspect.max(0.01);
+    if (fw / fh) > aspect {
+        // Wider than target -> pillarbox (bars left/right).
+        let vp_w = (fh * aspect).min(fw);
+        let vp_x = (fw - vp_w) * 0.5;
+        (vp_x, 0.0, vp_w, fh)
+    } else {
+        // Taller than target -> letterbox (bars top/bottom).
+        let vp_h = (fw / aspect).min(fh);
+        let vp_y = (fh - vp_h) * 0.5;
+        (0.0, vp_y, fw, vp_h)
+    }
+}
+
 /// Picks the preferred [`ShaderFormatCap`] from SDL's runtime capability bitmask.
 pub fn select_shader_format_cap(supported: ShaderFormat) -> ShaderFormatCap {
     if (supported & ShaderFormat::MSL) != ShaderFormat::INVALID {
@@ -639,28 +658,36 @@ impl GpuDevice for Sdl3GpuDevice {
                     )
                 };
                 if !raw_pass.is_null() {
+                    let target_aspect = {
+                        let base_w = self.viewport[2];
+                        let base_h = self.viewport[3];
+                        if base_w > 1.0 && base_h > 1.0 {
+                            base_w / base_h
+                        } else {
+                            4.0 / 3.0
+                        }
+                    };
+                    let (vp_x, vp_y, vp_w, vp_h) =
+                        compute_aspect_fit_viewport(sw_w, sw_h, target_aspect);
                     let vp = sdl3::sys::gpu::SDL_GPUViewport {
-                        x: self.viewport[0],
-                        y: self.viewport[1],
-                        w: self.viewport[2].max(1.0),
-                        h: self.viewport[3].max(1.0),
+                        x: vp_x,
+                        y: vp_y,
+                        w: vp_w.max(1.0),
+                        h: vp_h.max(1.0),
                         min_depth: self.viewport[4],
                         max_depth: self.viewport[5],
                     };
                     unsafe {
                         sdl3::sys::gpu::SDL_SetGPUViewport(raw_pass, &vp);
                     }
-                    let (sx, sy, sw, sh) = self.scissor;
-                    if sw > 0 && sh > 0 {
-                        let sc = sdl3::sys::rect::SDL_Rect {
-                            x: sx,
-                            y: sy,
-                            w: sw as i32,
-                            h: sh as i32,
-                        };
-                        unsafe {
-                            sdl3::sys::gpu::SDL_SetGPUScissor(raw_pass, &sc);
-                        }
+                    let sc = sdl3::sys::rect::SDL_Rect {
+                        x: vp_x.round() as i32,
+                        y: vp_y.round() as i32,
+                        w: vp_w.round().max(1.0) as i32,
+                        h: vp_h.round().max(1.0) as i32,
+                    };
+                    unsafe {
+                        sdl3::sys::gpu::SDL_SetGPUScissor(raw_pass, &sc);
                     }
 
                     for call in &draws {
@@ -786,5 +813,28 @@ impl GpuDevice for Sdl3GpuDevice {
         }
 
         self.frame_count = self.frame_count.saturating_add(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aspect_fit_viewport_pillarboxes_and_letterboxes() {
+        // Exact 4:3 fills window.
+        let (x, y, w, h) = compute_aspect_fit_viewport(640, 480, 4.0 / 3.0);
+        assert!((x - 0.0).abs() < 0.01 && (y - 0.0).abs() < 0.01);
+        assert!((w - 640.0).abs() < 0.01 && (h - 480.0).abs() < 0.01);
+
+        // 16:9 (1280x720) pillarboxes to 960x720 centered at x=160.
+        let (x, y, w, h) = compute_aspect_fit_viewport(1280, 720, 4.0 / 3.0);
+        assert!((x - 160.0).abs() < 0.01 && (y - 0.0).abs() < 0.01);
+        assert!((w - 960.0).abs() < 0.01 && (h - 720.0).abs() < 0.01);
+
+        // Tall (640x960) letterboxes to 640x480 centered at y=240.
+        let (x, y, w, h) = compute_aspect_fit_viewport(640, 960, 4.0 / 3.0);
+        assert!((x - 0.0).abs() < 0.01 && (y - 240.0).abs() < 0.01);
+        assert!((w - 640.0).abs() < 0.01 && (h - 480.0).abs() < 0.01);
     }
 }
