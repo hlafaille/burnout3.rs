@@ -161,8 +161,17 @@ pub fn lower_fpu_or_sse(insn: &Instruction) -> Option<String> {
             Some(st)
         }
         Mnemonic::Fxch => {
-            let idx = if insn.op_count() >= 1 && insn.op0_kind() == OpKind::Register {
-                st_index(insn.op0_register())
+            // In iced-x86, implicit/explicit `fxch st(i)` reports `op0 = ST0, op1 = STi`.
+            let idx = if insn.op_count() >= 2 && insn.op1_kind() == OpKind::Register {
+                let i1 = st_index(insn.op1_register());
+                if i1 == 0 && insn.op0_kind() == OpKind::Register {
+                    st_index(insn.op0_register())
+                } else {
+                    i1
+                }
+            } else if insn.op_count() >= 1 && insn.op0_kind() == OpKind::Register {
+                let i0 = st_index(insn.op0_register());
+                if i0 == 0 { 1 } else { i0 }
             } else {
                 1
             };
