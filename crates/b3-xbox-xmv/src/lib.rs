@@ -9,6 +9,8 @@ use std::sync::{Arc, Mutex};
 
 use b3_runtime::{Abi, DispatchTable, GuestMemory, NativeShimFn, read_stack_arg, return_with_abi};
 
+pub mod decoder;
+
 /// `XMVRESULT` indicating a frame was produced cleanly.
 pub const XMV_RESULT_OK: u32 = 0;
 
