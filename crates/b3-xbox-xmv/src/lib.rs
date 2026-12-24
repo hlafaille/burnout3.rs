@@ -134,11 +134,13 @@ pub fn register_stage1_stubs(table: &mut DispatchTable) {
         let shim: Arc<NativeShimFn> = Arc::new(move |ctx, mem, _table| {
             let desc_ptr = read_stack_arg(ctx, mem, 1)?;
             if desc_ptr != 0 {
-                let mut desc = [0u8; 20];
+                // Retail XDK 5849 XMVVIDEO_DESC is 16 bytes (4 DWORDs):
+                // Width, Height, FramesPerSecond, AudioStreamCount.
+                let mut desc = [0u8; 16];
                 desc[0..4].copy_from_slice(&XMV_DEFAULT_WIDTH.to_le_bytes());
                 desc[4..8].copy_from_slice(&XMV_DEFAULT_HEIGHT.to_le_bytes());
                 desc[8..12].copy_from_slice(&XMV_DEFAULT_FPS.to_le_bytes());
-                // AudioStreamCount = 0, Flags = 0.
+                // AudioStreamCount = 0.
                 mem.write_bytes(desc_ptr, &desc)?;
             }
             return_with_abi(ctx, mem, Abi::Stdcall { stack_bytes: 8 }, 0)?;

@@ -263,16 +263,14 @@ pub fn register(table: &mut DispatchTable, ctx: Arc<D3d8Context>) {
                         && (st.active_vertex_shader == 0x08
                             || (st.active_vertex_shader & 0x0E) == 0x04)
                     {
-                        let tex_va = if st.bound_textures[0] != 0 {
-                            st.bound_textures[0]
-                        } else {
-                            mem.read_u32(0x004A_1B78).unwrap_or(0)
-                        };
+                        let resolved_tex = resolve_guest_d3d_texture(mem, st.bound_textures[0])
+                            .or_else(|| {
+                                let fallback_va = mem.read_u32(0x004A_1B78).unwrap_or(0);
+                                resolve_guest_d3d_texture(mem, fallback_va)
+                            });
                         let mut bound_tex: Option<TextureId> = None;
                         let mut tex_wh = (1.0f32, 1.0f32);
-                        if let Some((data_va, tw, th, xfmt, byte_len)) =
-                            resolve_guest_d3d_texture(mem, tex_va)
-                        {
+                        if let Some((data_va, tw, th, xfmt, byte_len)) = resolved_tex {
                             let mut raw = vec![0u8; byte_len];
                             if mem.read_bytes(data_va, &mut raw).is_ok() {
                                 if let Ok(tid) = bridge.upload_or_get_guest_texture(
