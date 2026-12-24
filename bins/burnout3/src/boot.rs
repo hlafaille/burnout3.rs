@@ -192,17 +192,11 @@ impl GpuDevice for SharedBackendGpu {
     }
 
     fn present(&mut self) {
-        let control = {
-            let mut backend = self
-                .backend
-                .lock()
-                .expect("platform backend mutex poisoned");
-            backend.gpu_mut().present();
-            backend.window_mut().poll_events()
-        };
-        if control == b3_platform::WindowControl::Quit {
-            std::process::exit(0);
-        }
+        self.backend
+            .lock()
+            .expect("platform backend mutex poisoned")
+            .gpu_mut()
+            .present();
     }
 }
 
@@ -409,7 +403,22 @@ pub fn run_xbe_image(
             }
         };
         if let Some(jh) = main_jh {
-            let _ = jh.join();
+            if cfg.headless {
+                let _ = jh.join();
+            } else {
+                while !jh.is_finished() {
+                    let control = backend
+                        .lock()
+                        .expect("platform backend mutex poisoned")
+                        .window_mut()
+                        .poll_events();
+                    if control == b3_platform::WindowControl::Quit {
+                        std::process::exit(0);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(16));
+                }
+                let _ = jh.join();
+            }
         }
         if let Some(trap) = kernel.last_thread_trap.lock().unwrap().take() {
             result = Err(trap);
