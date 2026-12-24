@@ -81,6 +81,21 @@ pub fn map_xbe_into_guest(
     let raw = xbe.raw_bytes();
     let mut section_perms: Vec<(u32, usize, PagePerm)> = Vec::with_capacity(xbe.sections().len());
 
+    // 0. Map XBE headers (base_addr..base_addr+size_of_headers) as RW because retail
+    // Xbox CRT startup inspects and patches the certificate header size in place.
+    let header_len = if raw.len() >= 0x10C {
+        let size_of_headers = u32::from_le_bytes([raw[0x108], raw[0x109], raw[0x10A], raw[0x10B]]);
+        (size_of_headers as usize).min(raw.len())
+    } else {
+        raw.len().min(PAGE_SIZE)
+    };
+    if header_len > 0 {
+        let base_va = xbe.base_addr();
+        mem.set_permissions(base_va, header_len, PagePerm::READ | PagePerm::WRITE);
+        mem.write_bytes(base_va, &raw[..header_len])
+            .map_err(|e| KernelLoadError(format!("failed to copy XBE headers: {e}")))?;
+    }
+
     // 1. Zero-fill virtual size and copy raw section contents while pages are RW.
     let zero_chunk = [0u8; PAGE_SIZE];
     for sec in xbe.sections() {

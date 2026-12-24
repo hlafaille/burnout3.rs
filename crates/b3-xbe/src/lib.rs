@@ -127,7 +127,7 @@ mod tests {
         let xbe = XbeImage::parse(raw).unwrap();
         assert_eq!(xbe.entry_point_va(), 0x001D_2807);
         assert_eq!(xbe.kernel_imports()[0].ordinal, 187);
-        assert_eq!(xbe.kernel_imports()[0].name, "NtCreateFile");
+        assert_eq!(xbe.kernel_imports()[0].name, "NtClose");
         assert_eq!(xbe.kernel_imports()[1].ordinal, 219);
         assert_eq!(xbe.kernel_imports()[1].name, "NtReadFile");
         assert!(!xbe.is_debug());
@@ -162,7 +162,7 @@ mod tests {
         assert_eq!(xbe.entry_point_va(), 0x001D_0040);
         assert_eq!(xbe.kernel_imports().len(), 2);
         assert_eq!(xbe.kernel_imports()[0].name, "DbgPrint");
-        assert_eq!(xbe.kernel_imports()[1].name, "NtClose");
+        assert_eq!(xbe.kernel_imports()[1].name, "NtClearEvent");
     }
 
     #[test]

@@ -3,7 +3,10 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
 use std::time::Instant;
+
+use b3_runtime::ExecTrap;
 
 use b3_xiso::VirtualFileSystem;
 
@@ -196,6 +199,8 @@ pub struct XboxKernelState {
     pub tls_index_va: AtomicU32,
     pub next_tid: AtomicU32,
     pub display_fb_va: AtomicU32,
+    pub spawned_threads: Mutex<Vec<JoinHandle<()>>>,
+    pub last_thread_trap: Mutex<Option<ExecTrap>>,
 }
 
 impl XboxKernelState {
@@ -227,6 +232,8 @@ impl XboxKernelState {
             tls_index_va: AtomicU32::new(0),
             next_tid: AtomicU32::new(2),
             display_fb_va: AtomicU32::new(0),
+            spawned_threads: Mutex::new(Vec::new()),
+            last_thread_trap: Mutex::new(None),
         }
     }
 

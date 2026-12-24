@@ -68,7 +68,14 @@ pub fn analyze_executable_sections(xbe: &XbeImage) -> Vec<DiscoveredFunction> {
     functions
 }
 
+const KNOWN_DATA_SECTIONS: &[&str] = &[
+    ".rdata", ".data", ".data1", "XON_RD", "$$XTIMAGE", "$$XSIMAGE", ".XTLID",
+];
+
 fn is_executable_section(sec: &XbeSection) -> bool {
+    if KNOWN_DATA_SECTIONS.contains(&sec.name.as_str()) {
+        return false;
+    }
     (sec.flags & SECTION_FLAG_EXECUTABLE) != 0 || KNOWN_EXEC_SECTIONS.contains(&sec.name.as_str())
 }
 
@@ -111,6 +118,13 @@ fn collect_function_seeds(xbe: &XbeImage, exec_sections: &[&XbeSection]) -> BTre
                 let target = insn.near_branch32();
                 if find_exec_section(target, exec_sections).is_some() {
                     seeds.insert(target);
+                }
+            } else if insn.mnemonic() == Mnemonic::Push && insn.op0_kind() == OpKind::Immediate32 {
+                let candidate = insn.immediate32();
+                if let Some(target_sec) = find_exec_section(candidate, exec_sections)
+                    && is_plausible_code_target(xbe, target_sec, candidate)
+                {
+                    seeds.insert(candidate);
                 }
             }
         }

@@ -881,15 +881,15 @@ pub(crate) fn effective_addr_expr(insn: &Instruction) -> String {
     let mut parts: Vec<String> = Vec::new();
     let base = insn.memory_base();
     if base != Register::None {
-        parts.push(read_reg_expr(base));
+        parts.push(format!("({} as u32)", read_reg_expr(base)));
     }
     let index = insn.memory_index();
     if index != Register::None {
         let scale = insn.memory_index_scale();
         if scale > 1 {
-            parts.push(format!("{}.wrapping_mul({scale})", read_reg_expr(index)));
+            parts.push(format!("({} as u32).wrapping_mul({scale})", read_reg_expr(index)));
         } else {
-            parts.push(read_reg_expr(index));
+            parts.push(format!("({} as u32)", read_reg_expr(index)));
         }
     }
     let disp = insn.memory_displacement32();
@@ -929,21 +929,21 @@ pub(crate) fn read_mem_expr(addr_expr: &str, bits: u32, fs: bool) -> String {
 pub(crate) fn write_mem_stmt(addr_expr: &str, bits: u32, fs: bool, val_expr: &str) -> String {
     if fs {
         match bits {
-            8 => format!("ctx.write_fs_u8(mem, {addr_expr}, {val_expr})?;"),
-            16 => format!("ctx.write_fs_u16(mem, {addr_expr}, {val_expr})?;"),
-            32 => format!("ctx.write_fs_u32(mem, {addr_expr}, {val_expr})?;"),
-            64 => format!("mem.write_u64(ctx.fs_base.wrapping_add({addr_expr}), {val_expr})?;"),
-            128 => format!("mem.write_u128(ctx.fs_base.wrapping_add({addr_expr}), {val_expr})?;"),
-            _ => format!("ctx.write_fs_u32(mem, {addr_expr}, {val_expr})?;"),
+            8 => format!("ctx.write_fs_u8(mem, {addr_expr}, ({val_expr}) as u8)?;"),
+            16 => format!("ctx.write_fs_u16(mem, {addr_expr}, ({val_expr}) as u16)?;"),
+            32 => format!("ctx.write_fs_u32(mem, {addr_expr}, ({val_expr}) as u32)?;"),
+            64 => format!("mem.write_u64(ctx.fs_base.wrapping_add({addr_expr}), ({val_expr}) as u64)?;"),
+            128 => format!("mem.write_u128(ctx.fs_base.wrapping_add({addr_expr}), ({val_expr}) as u128)?;"),
+            _ => format!("ctx.write_fs_u32(mem, {addr_expr}, ({val_expr}) as u32)?;"),
         }
     } else {
         match bits {
-            8 => format!("mem.write_u8({addr_expr}, {val_expr})?;"),
-            16 => format!("mem.write_u16({addr_expr}, {val_expr})?;"),
-            32 => format!("mem.write_u32({addr_expr}, {val_expr})?;"),
-            64 => format!("mem.write_u64({addr_expr}, {val_expr})?;"),
-            128 => format!("mem.write_u128({addr_expr}, {val_expr})?;"),
-            _ => format!("mem.write_u32({addr_expr}, {val_expr})?;"),
+            8 => format!("mem.write_u8({addr_expr}, ({val_expr}) as u8)?;"),
+            16 => format!("mem.write_u16({addr_expr}, ({val_expr}) as u16)?;"),
+            32 => format!("mem.write_u32({addr_expr}, ({val_expr}) as u32)?;"),
+            64 => format!("mem.write_u64({addr_expr}, ({val_expr}) as u64)?;"),
+            128 => format!("mem.write_u128({addr_expr}, ({val_expr}) as u128)?;"),
+            _ => format!("mem.write_u32({addr_expr}, ({val_expr}) as u32)?;"),
         }
     }
 }
@@ -978,7 +978,13 @@ pub(crate) fn read_op_expr(insn: &Instruction, op: u32, bits: u32) -> String {
         OpKind::Immediate32 => format!("{:#x}u32", insn.immediate32()),
         OpKind::Immediate8to16 => format!("{:#x}u16", insn.immediate8to16() as u16),
         OpKind::Immediate8to32 => format!("{:#x}u32", insn.immediate8to32() as u32),
-        _ => "0u32".to_string(),
+        _ => match bits {
+            8 => "0u8".to_string(),
+            16 => "0u16".to_string(),
+            64 => "0u64".to_string(),
+            128 => "0u128".to_string(),
+            _ => "0u32".to_string(),
+        },
     }
 }
 
@@ -1165,7 +1171,7 @@ mod tests {
         assert!(movsd_src.contains("while ctx.ecx != 0"));
         assert!(movsd_src.contains("ctx.df"));
         assert!(movsd_src.contains("mem.read_u32(ctx.esi)?"));
-        assert!(movsd_src.contains("mem.write_u32(ctx.edi, _v)?;"));
+        assert!(movsd_src.contains("mem.write_u32(ctx.edi, (_v) as u32)?;"));
 
         // 3. FS:[0x28] TLS load:
         //    mov eax, fs:[0x28] ; 64 A1 28 00 00 00

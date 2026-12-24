@@ -13,10 +13,12 @@ use b3_platform::{
 };
 use sdl3::VideoSubsystem;
 use sdl3::gpu::{
-    BlendFactor as SdlBlendFactor, Buffer, BufferUsageFlags, CompareOp as SdlCompareOp,
-    CullMode as SdlCullMode, Device, GraphicsPipeline, PrimitiveType, SampleCount, Shader,
-    ShaderFormat, ShaderStage as SdlShaderStage, Texture, TextureCreateInfo,
-    TextureFormat as SdlTextureFormat, TextureType, TextureUsage, VertexElementFormat,
+    BlendFactor as SdlBlendFactor, Buffer, BufferRegion, BufferUsageFlags,
+    CompareOp as SdlCompareOp, CullMode as SdlCullMode, Device, GraphicsPipeline, IndexElementSize,
+    PrimitiveType, SampleCount, Sampler, SamplerCreateInfo, Shader, ShaderFormat,
+    ShaderStage as SdlShaderStage, Texture, TextureCreateInfo, TextureFormat as SdlTextureFormat,
+    TextureRegion, TextureTransferInfo, TextureType, TextureUsage, TransferBufferLocation,
+    TransferBufferUsage, VertexElementFormat,
 };
 use sdl3::video::Window;
 
@@ -24,29 +26,43 @@ use crate::shader_compiler::{CompiledShaderArtifact, NagaShaderCompiler, ShaderR
 
 struct TextureRecord {
     desc: TextureDesc,
-    _handle: Option<Texture<'static>>,
+    handle: Option<Texture<'static>>,
 }
 
 struct BufferRecord {
-    _size: usize,
-    _handle: Option<Buffer>,
+    size: usize,
+    handle: Option<Buffer>,
 }
 
 struct ShaderRecord {
     stage: ShaderStage,
-    _handle: Option<Shader>,
+    handle: Option<Shader>,
     _reflection: ShaderReflection,
 }
 
 struct PipelineRecord {
     _desc: PipelineDesc,
-    _handle: Option<GraphicsPipeline>,
+    handle: Option<GraphicsPipeline>,
+}
+
+struct PendingTextureUpload {
+    texture_id: u64,
+    mip_level: u32,
+    data: Vec<u8>,
+}
+
+struct PendingBufferUpload {
+    buffer_id: u64,
+    offset: u32,
+    data: Vec<u8>,
 }
 
 /// `SDL_GPU` device implementation with dynamic shader format negotiation and graceful
 /// headless/dummy fallback when no hardware GPU driver is available.
 pub struct Sdl3GpuDevice {
     device: Option<Device>,
+    window_raw: *mut sdl3::sys::video::SDL_Window,
+    default_sampler: Option<Sampler>,
     shader_cap: ShaderFormatCap,
     compiler: NagaShaderCompiler,
     next_id: u64,
@@ -54,6 +70,9 @@ pub struct Sdl3GpuDevice {
     buffers: BTreeMap<u64, BufferRecord>,
     shaders: BTreeMap<u64, ShaderRecord>,
     pipelines: BTreeMap<u64, PipelineRecord>,
+    pending_texture_uploads: Vec<PendingTextureUpload>,
+    pending_buffer_uploads: Vec<PendingBufferUpload>,
+    pending_draws: Vec<DrawCall>,
     clear_color: [f32; 4],
     clear_depth: f32,
     clear_stencil: u8,
@@ -78,21 +97,26 @@ impl Sdl3GpuDevice {
         let requested_formats = ShaderFormat::SPIRV | ShaderFormat::MSL;
         let device = Device::new(video, requested_formats, false).ok();
 
-        let (device, shader_cap, swapchain_claimed) = match device {
+        let (device, default_sampler, shader_cap, swapchain_claimed) = match device {
             Some(dev) => {
                 let supported = dev.get_shader_formats();
                 let cap = select_shader_format_cap(supported);
                 match dev.with_window(window) {
-                    Ok(claimed) => (Some(claimed), cap, true),
-                    Err(_) => (None, cap, false),
+                    Ok(claimed) => {
+                        let sampler = claimed.create_sampler(SamplerCreateInfo::new()).ok();
+                        (Some(claimed), sampler, cap, true)
+                    }
+                    Err(_) => (None, None, cap, false),
                 }
             }
-            None => (None, ShaderFormatCap::SpirV, false),
+            None => (None, None, ShaderFormatCap::SpirV, false),
         };
 
         let (w, h) = window.size_in_pixels();
         Self {
             device,
+            window_raw: window.raw(),
+            default_sampler,
             shader_cap,
             compiler: NagaShaderCompiler::new(),
             next_id: 1,
@@ -100,6 +124,9 @@ impl Sdl3GpuDevice {
             buffers: BTreeMap::new(),
             shaders: BTreeMap::new(),
             pipelines: BTreeMap::new(),
+            pending_texture_uploads: Vec::new(),
+            pending_buffer_uploads: Vec::new(),
+            pending_draws: Vec::new(),
             clear_color: [0.0, 0.0, 0.0, 1.0],
             clear_depth: 1.0,
             clear_stencil: 0,
@@ -241,17 +268,18 @@ impl GpuDevice for Sdl3GpuDevice {
         });
         self.textures.insert(
             id,
-            TextureRecord {
-                desc,
-                _handle: handle,
-            },
+            TextureRecord { desc, handle },
         );
         TextureId(id)
     }
 
-    fn upload_texture_data(&mut self, id: TextureId, mip_level: u32, _data: &[u8]) {
-        if let Some(rec) = self.textures.get(&id.0) {
-            let _ = (rec.desc, mip_level);
+    fn upload_texture_data(&mut self, id: TextureId, mip_level: u32, data: &[u8]) {
+        if self.textures.contains_key(&id.0) && !data.is_empty() {
+            self.pending_texture_uploads.push(PendingTextureUpload {
+                texture_id: id.0,
+                mip_level,
+                data: data.to_vec(),
+            });
         }
     }
 
@@ -271,17 +299,19 @@ impl GpuDevice for Sdl3GpuDevice {
         });
         self.buffers.insert(
             id,
-            BufferRecord {
-                _size: size,
-                _handle: handle,
-            },
+            BufferRecord { size, handle },
         );
         BufferId(id)
     }
 
-    fn upload_buffer_data(&mut self, id: BufferId, offset: usize, _data: &[u8]) {
-        if let Some(_rec) = self.buffers.get(&id.0) {
-            let _ = offset;
+    fn upload_buffer_data(&mut self, id: BufferId, offset: usize, data: &[u8]) {
+        if self.buffers.contains_key(&id.0) && !data.is_empty() {
+            let offset_u32 = u32::try_from(offset).unwrap_or(u32::MAX);
+            self.pending_buffer_uploads.push(PendingBufferUpload {
+                buffer_id: id.0,
+                offset: offset_u32,
+                data: data.to_vec(),
+            });
         }
     }
 
@@ -340,7 +370,7 @@ impl GpuDevice for Sdl3GpuDevice {
             id,
             ShaderRecord {
                 stage,
-                _handle: handle,
+                handle,
                 _reflection: reflection,
             },
         );
@@ -355,8 +385,8 @@ impl GpuDevice for Sdl3GpuDevice {
             if vs.stage != ShaderStage::Vertex || fs.stage != ShaderStage::Fragment {
                 return None;
             }
-            let vs_handle = vs._handle.as_ref()?;
-            let fs_handle = fs._handle.as_ref()?;
+            let vs_handle = vs.handle.as_ref()?;
+            let fs_handle = fs.handle.as_ref()?;
 
             let vb_descs = [sdl3::gpu::VertexBufferDescription::new()
                 .with_slot(0)
@@ -411,7 +441,7 @@ impl GpuDevice for Sdl3GpuDevice {
             id,
             PipelineRecord {
                 _desc: desc,
-                _handle: handle,
+                handle,
             },
         );
         PipelineId(id)
@@ -443,13 +473,275 @@ impl GpuDevice for Sdl3GpuDevice {
     }
 
     fn draw(&mut self, call: &DrawCall) {
-        let _ = (
-            self.pipelines.get(&call.pipeline.0),
-            self.buffers.get(&call.vertex_buffer.0),
-        );
+        self.pending_draws.push(call.clone());
     }
 
     fn present(&mut self) {
+        let tex_uploads = std::mem::take(&mut self.pending_texture_uploads);
+        let buf_uploads = std::mem::take(&mut self.pending_buffer_uploads);
+        let draws = std::mem::take(&mut self.pending_draws);
+
+        if let Some(dev) = self.device.as_ref()
+            && self.swapchain_claimed
+            && !self.window_raw.is_null()
+            && let Ok(cmd) = dev.acquire_command_buffer()
+        {
+            // 1. Copy pass: upload staged textures and buffers via SDL_GPUTransferBuffer.
+            if !tex_uploads.is_empty() || !buf_uploads.is_empty() {
+                if let Ok(copy_pass) = dev.begin_copy_pass(&cmd) {
+                    for upload in &buf_uploads {
+                        let Some(buf_rec) = self.buffers.get(&upload.buffer_id) else {
+                            continue;
+                        };
+                        let Some(dst_buf) = buf_rec.handle.as_ref() else {
+                            continue;
+                        };
+                        let len = upload.data.len().min(buf_rec.size.saturating_sub(upload.offset as usize));
+                        if len == 0 {
+                            continue;
+                        }
+                        if let Ok(xfer) = dev
+                            .create_transfer_buffer()
+                            .with_usage(TransferBufferUsage::UPLOAD)
+                            .with_size(len as u32)
+                            .build()
+                        {
+                            let mut map = xfer.map::<u8>(dev, false);
+                            map.mem_mut()[..len].copy_from_slice(&upload.data[..len]);
+                            map.unmap();
+                            copy_pass.upload_to_gpu_buffer(
+                                TransferBufferLocation::new()
+                                    .with_transfer_buffer(&xfer)
+                                    .with_offset(0),
+                                BufferRegion::new()
+                                    .with_buffer(dst_buf)
+                                    .with_offset(upload.offset)
+                                    .with_size(len as u32),
+                                false,
+                            );
+                        }
+                    }
+
+                    for upload in &tex_uploads {
+                        let Some(tex_rec) = self.textures.get(&upload.texture_id) else {
+                            continue;
+                        };
+                        let Some(dst_tex) = tex_rec.handle.as_ref() else {
+                            continue;
+                        };
+                        let w = (tex_rec.desc.width >> upload.mip_level).max(1);
+                        let h = (tex_rec.desc.height >> upload.mip_level).max(1);
+                        let len = upload.data.len();
+                        if len == 0 {
+                            continue;
+                        }
+                        if let Ok(xfer) = dev
+                            .create_transfer_buffer()
+                            .with_usage(TransferBufferUsage::UPLOAD)
+                            .with_size(len as u32)
+                            .build()
+                        {
+                            let mut map = xfer.map::<u8>(dev, false);
+                            map.mem_mut()[..len].copy_from_slice(&upload.data[..len]);
+                            map.unmap();
+                            copy_pass.upload_to_gpu_texture(
+                                TextureTransferInfo::new()
+                                    .with_transfer_buffer(&xfer)
+                                    .with_offset(0),
+                                TextureRegion::new()
+                                    .with_texture(dst_tex)
+                                    .with_mip_level(upload.mip_level)
+                                    .with_width(w)
+                                    .with_height(h)
+                                    .with_depth(1),
+                                false,
+                            );
+                        }
+                    }
+                    dev.end_copy_pass(copy_pass);
+                }
+            }
+
+            // 2. Render pass: acquire swapchain texture, clear, replay draws, submit.
+            let mut raw_swapchain: *mut sdl3::sys::gpu::SDL_GPUTexture = std::ptr::null_mut();
+            let mut sw_w: u32 = 0;
+            let mut sw_h: u32 = 0;
+            let acquired = unsafe {
+                sdl3::sys::gpu::SDL_WaitAndAcquireGPUSwapchainTexture(
+                    cmd.raw(),
+                    self.window_raw,
+                    &mut raw_swapchain,
+                    &mut sw_w,
+                    &mut sw_h,
+                )
+            };
+            if acquired && !raw_swapchain.is_null() {
+                let target_info = sdl3::sys::gpu::SDL_GPUColorTargetInfo {
+                    texture: raw_swapchain,
+                    mip_level: 0,
+                    layer_or_depth_plane: 0,
+                    clear_color: sdl3::sys::pixels::SDL_FColor {
+                        r: self.clear_color[0],
+                        g: self.clear_color[1],
+                        b: self.clear_color[2],
+                        a: self.clear_color[3],
+                    },
+                    load_op: sdl3::sys::gpu::SDL_GPULoadOp::CLEAR,
+                    store_op: sdl3::sys::gpu::SDL_GPUStoreOp::STORE,
+                    resolve_texture: std::ptr::null_mut(),
+                    resolve_mip_level: 0,
+                    resolve_layer: 0,
+                    cycle: false,
+                    cycle_resolve_texture: false,
+                    ..Default::default()
+                };
+                let raw_pass = unsafe {
+                    sdl3::sys::gpu::SDL_BeginGPURenderPass(
+                        cmd.raw(),
+                        &target_info,
+                        1,
+                        std::ptr::null(),
+                    )
+                };
+                if !raw_pass.is_null() {
+                    let vp = sdl3::sys::gpu::SDL_GPUViewport {
+                        x: self.viewport[0],
+                        y: self.viewport[1],
+                        w: self.viewport[2].max(1.0),
+                        h: self.viewport[3].max(1.0),
+                        min_depth: self.viewport[4],
+                        max_depth: self.viewport[5],
+                    };
+                    unsafe {
+                        sdl3::sys::gpu::SDL_SetGPUViewport(raw_pass, &vp);
+                    }
+                    let (sx, sy, sw, sh) = self.scissor;
+                    if sw > 0 && sh > 0 {
+                        let sc = sdl3::sys::rect::SDL_Rect {
+                            x: sx,
+                            y: sy,
+                            w: sw as i32,
+                            h: sh as i32,
+                        };
+                        unsafe {
+                            sdl3::sys::gpu::SDL_SetGPUScissor(raw_pass, &sc);
+                        }
+                    }
+
+                    for call in &draws {
+                        let Some(pipe_rec) = self.pipelines.get(&call.pipeline.0) else {
+                            continue;
+                        };
+                        let Some(pipe_handle) = pipe_rec.handle.as_ref() else {
+                            continue;
+                        };
+                        let Some(vb_rec) = self.buffers.get(&call.vertex_buffer.0) else {
+                            continue;
+                        };
+                        let Some(vb_handle) = vb_rec.handle.as_ref() else {
+                            continue;
+                        };
+                        unsafe {
+                            sdl3::sys::gpu::SDL_BindGPUGraphicsPipeline(
+                                raw_pass,
+                                pipe_handle.raw(),
+                            );
+                            let vb_binding = sdl3::sys::gpu::SDL_GPUBufferBinding {
+                                buffer: vb_handle.raw(),
+                                offset: 0,
+                            };
+                            sdl3::sys::gpu::SDL_BindGPUVertexBuffers(raw_pass, 0, &vb_binding, 1);
+                        }
+
+                        if !call.textures.is_empty()
+                            && let Some(sampler) = self.default_sampler.as_ref()
+                        {
+                            let bindings: Vec<sdl3::sys::gpu::SDL_GPUTextureSamplerBinding> = call
+                                .textures
+                                .iter()
+                                .filter_map(|tid| {
+                                    let tex = self.textures.get(&tid.0)?.handle.as_ref()?;
+                                    Some(sdl3::sys::gpu::SDL_GPUTextureSamplerBinding {
+                                        texture: tex.raw(),
+                                        sampler: sampler.raw(),
+                                    })
+                                })
+                                .collect();
+                            if !bindings.is_empty() {
+                                unsafe {
+                                    sdl3::sys::gpu::SDL_BindGPUFragmentSamplers(
+                                        raw_pass,
+                                        0,
+                                        bindings.as_ptr(),
+                                        bindings.len() as u32,
+                                    );
+                                }
+                            }
+                        }
+
+                        if !call.uniform_bytes.is_empty() {
+                            unsafe {
+                                sdl3::sys::gpu::SDL_PushGPUVertexUniformData(
+                                    cmd.raw(),
+                                    0,
+                                    call.uniform_bytes.as_ptr() as *const std::ffi::c_void,
+                                    call.uniform_bytes.len() as u32,
+                                );
+                                sdl3::sys::gpu::SDL_PushGPUFragmentUniformData(
+                                    cmd.raw(),
+                                    0,
+                                    call.uniform_bytes.as_ptr() as *const std::ffi::c_void,
+                                    call.uniform_bytes.len() as u32,
+                                );
+                            }
+                        }
+
+                        if let Some(ib_id) = call.index_buffer
+                            && let Some(ib_rec) = self.buffers.get(&ib_id.0)
+                            && let Some(ib_handle) = ib_rec.handle.as_ref()
+                            && call.index_count > 0
+                        {
+                            let ib_binding = sdl3::sys::gpu::SDL_GPUBufferBinding {
+                                buffer: ib_handle.raw(),
+                                offset: 0,
+                            };
+                            unsafe {
+                                sdl3::sys::gpu::SDL_BindGPUIndexBuffer(
+                                    raw_pass,
+                                    &ib_binding,
+                                    IndexElementSize::_32BIT,
+                                );
+                                sdl3::sys::gpu::SDL_DrawGPUIndexedPrimitives(
+                                    raw_pass,
+                                    call.index_count,
+                                    1,
+                                    call.first_index,
+                                    call.first_vertex as i32,
+                                    0,
+                                );
+                            }
+                        } else if call.vertex_count > 0 {
+                            unsafe {
+                                sdl3::sys::gpu::SDL_DrawGPUPrimitives(
+                                    raw_pass,
+                                    call.vertex_count,
+                                    1,
+                                    call.first_vertex,
+                                    0,
+                                );
+                            }
+                        }
+                    }
+
+                    unsafe {
+                        sdl3::sys::gpu::SDL_EndGPURenderPass(raw_pass);
+                    }
+                }
+            }
+
+            let _ = cmd.submit();
+        }
+
         self.frame_count = self.frame_count.saturating_add(1);
     }
 }

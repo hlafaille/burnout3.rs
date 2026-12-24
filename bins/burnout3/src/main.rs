@@ -1,7 +1,5 @@
 //! Burnout 3: Takedown host runner binary.
 
-pub mod boot;
-
 use std::fs::File;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -12,7 +10,7 @@ use b3_runtime::{ExecTrap, SymbolManifest};
 use b3_xbe::XbeImage;
 use b3_xiso::{VirtualFileSystem, XisoReader};
 
-use crate::boot::{BootConfig, DEFAULT_TRAP_REPORT_PATH, run_xbe_image};
+use burnout3::boot::{BootConfig, DEFAULT_TRAP_REPORT_PATH, run_xbe_image};
 
 struct CliArgs {
     iso_path: PathBuf,

@@ -151,7 +151,7 @@ fn emit_shard_crate(
         let mut mod_src = String::new();
         let _ = writeln!(
             mod_src,
-            "#![allow(unused_variables, unused_mut, unused_assignments, unreachable_code, dead_code, non_snake_case)]"
+            "#![allow(unused_variables, unused_mut, unused_assignments, unused_parens, unused_imports, unreachable_code, unreachable_patterns, dead_code, non_snake_case)]"
         );
         let _ = writeln!(mod_src);
         let _ = writeln!(mod_src, "use b3_runtime::CpuContext;");

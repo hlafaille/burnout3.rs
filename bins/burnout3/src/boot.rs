@@ -387,7 +387,27 @@ pub fn run_xbe_image(
         );
     }
 
-    let result = dispatch.call(&mut ctx, &mem, xbe.entry_point_va());
+    let mut result = dispatch.call(&mut ctx, &mem, xbe.entry_point_va());
+    if result.is_ok() {
+        // Xbox bootstrap entries (e.g. 0x001D2807) spawn WinMainCRTStartup via
+        // PsCreateSystemThreadEx and return immediately. Wait for spawned guest
+        // threads so execution continues until exit or first trap.
+        loop {
+            let pending: Vec<_> = {
+                let mut guard = kernel.spawned_threads.lock().unwrap();
+                guard.drain(..).collect()
+            };
+            if pending.is_empty() {
+                break;
+            }
+            for jh in pending {
+                let _ = jh.join();
+            }
+        }
+        if let Some(trap) = kernel.last_thread_trap.lock().unwrap().take() {
+            result = Err(trap);
+        }
+    }
     if let Err(ExecTrap::UnimplementedShim(ref report)) = result {
         write_trap_report_json(report, &cfg.trap_report_path);
     }

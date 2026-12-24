@@ -53,7 +53,7 @@ const ORD_KE_SET_EVENT: u16 = 145;
 const ORD_KE_SET_PRIORITY_THREAD: u16 = 148;
 const ORD_KE_WAIT_FOR_MULTIPLE_OBJECTS: u16 = 158;
 const ORD_KE_WAIT_FOR_SINGLE_OBJECT: u16 = 159;
-const ORD_NT_CLEAR_EVENT: u16 = 185;
+const ORD_NT_CLEAR_EVENT: u16 = 186;
 const ORD_NT_CREATE_EVENT: u16 = 189;
 const ORD_NT_CREATE_MUTANT: u16 = 192;
 const ORD_NT_CREATE_SEMAPHORE: u16 = 193;
@@ -458,10 +458,11 @@ pub fn register(table: &mut DispatchTable, kernel: Arc<XboxKernelState>) {
                     mem_ptr: mem as *const GuestMemory as usize,
                     table_ptr: table as *const DispatchTable as usize,
                 };
-                thread::spawn(move || {
+                let k_thread = Arc::clone(&k);
+                let jh = thread::spawn(move || {
                     let env = env;
                     // SAFETY: GuestMemory and DispatchTable outlive spawned guest threads
-                    // coordinated via thread handle waits.
+                    // coordinated via thread handle waits / join_spawned_threads.
                     let mem_ref = unsafe { &*(env.mem_ptr as *const GuestMemory) };
                     let table_ref = unsafe { &*(env.table_ptr as *const DispatchTable) };
                     let res = table_ref.call_guest(
@@ -471,7 +472,16 @@ pub fn register(table: &mut DispatchTable, kernel: Arc<XboxKernelState>) {
                         start_routine,
                         &[start_ctx1, start_ctx2],
                     );
-                    let code = res.unwrap_or(child_ctx.eax);
+                    let code = match res {
+                        Ok(ret) => ret,
+                        Err(trap) => {
+                            let mut slot = k_thread.last_thread_trap.lock().unwrap();
+                            if slot.is_none() {
+                                *slot = Some(trap);
+                            }
+                            child_ctx.eax
+                        }
+                    };
                     let mut guard = prim.state.lock().unwrap();
                     if let KernelObject::Thread {
                         exit_code, done, ..
@@ -482,6 +492,7 @@ pub fn register(table: &mut DispatchTable, kernel: Arc<XboxKernelState>) {
                     }
                     prim.cvar.notify_all();
                 });
+                k.spawned_threads.lock().unwrap().push(jh);
 
                 return_with_abi(ctx, mem, Abi::Stdcall { stack_bytes: 40 }, NTSTATUS_SUCCESS)?;
                 Ok(())
