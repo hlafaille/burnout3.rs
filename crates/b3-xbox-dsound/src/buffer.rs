@@ -82,7 +82,20 @@ pub fn register(table: &mut DispatchTable, state: &Arc<Mutex<DSoundHleState>>) {
                     meta.data_size = data_size;
                     meta.play_start = 0;
                     meta.play_length = data_size;
-                    load_buffer_region_into_voice(&mut guard, mem, buf_va);
+                    // Avoid decoding an entire multi-MB sound bank before SetFormat/SetPlayRegion.
+                    if data_size <= 256 * 1024 {
+                        load_buffer_region_into_voice(&mut guard, mem, buf_va);
+                    }
+                    static CNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                    let n = CNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if n < 8 {
+                        if let Some(m) = guard.buffer_meta.get(&buf_va) {
+                            eprintln!(
+                                "TRACE dsound::SetBufferData(#{n}) buf={buf_va:#010X} data={:#010X} sz={} tag={:#x} ch={} sr={} bits={}",
+                                m.data_va, m.data_size, m.format_tag, m.channels, m.sample_rate, m.bits_per_sample
+                            );
+                        }
+                    }
                     return_with_abi(ctx, mem, Abi::Stdcall { stack_bytes: 12 }, DS_OK)?;
                 } else {
                     return_with_abi(
@@ -111,6 +124,16 @@ pub fn register(table: &mut DispatchTable, state: &Arc<Mutex<DSoundHleState>>) {
                     meta.play_start = play_start;
                     meta.play_length = play_length;
                     load_buffer_region_into_voice(&mut guard, mem, buf_va);
+                    static CNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                    let n = CNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if n < 8 {
+                        if let Some(m) = guard.buffer_meta.get(&buf_va) {
+                            eprintln!(
+                                "TRACE dsound::SetBufferData(#{n}) buf={buf_va:#010X} data={:#010X} sz={} tag={:#x} ch={} sr={} bits={}",
+                                m.data_va, m.data_size, m.format_tag, m.channels, m.sample_rate, m.bits_per_sample
+                            );
+                        }
+                    }
                     return_with_abi(ctx, mem, Abi::Stdcall { stack_bytes: 12 }, DS_OK)?;
                 } else {
                     return_with_abi(
@@ -233,6 +256,11 @@ pub fn register(table: &mut DispatchTable, state: &Arc<Mutex<DSoundHleState>>) {
                     let voice_id = meta.voice_id;
                     meta.looping = looping;
                     guard.mixer.play_voice(voice_id, looping);
+                    static CNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                    let n = CNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if n < 10 {
+                        eprintln!("TRACE dsound::Play(#{n}) buf={buf_va:#010X} voice={voice_id} looping={looping}");
+                    }
                     return_with_abi(ctx, mem, Abi::Stdcall { stack_bytes: 16 }, DS_OK)?;
                 } else {
                     return_with_abi(
@@ -457,6 +485,34 @@ pub fn register(table: &mut DispatchTable, state: &Arc<Mutex<DSoundHleState>>) {
                 let mut guard = st.lock().unwrap();
                 if let Some(voice_id) = guard.buffer_meta.get(&buf_va).map(|meta| meta.voice_id) {
                     guard.mixer.set_voice_mixbins(voice_id, 1.0, 1.0);
+                }
+                return_with_abi(ctx, mem, Abi::Stdcall { stack_bytes: 8 }, DS_OK)?;
+                Ok(())
+            }),
+        );
+    }
+
+    // HRESULT IDirectSoundBuffer_SetFormat(pBuffer, pWaveFormatEx)
+    {
+        let st = Arc::clone(state);
+        table.register_native_symbol(
+            "dsound::IDirectSoundBuffer_SetFormat",
+            Arc::new(move |ctx, mem, _table| {
+                let buf_va = read_stack_arg(ctx, mem, 0)?;
+                let wfx_va = read_stack_arg(ctx, mem, 1)?;
+                if wfx_va != 0
+                    && let Ok(fmt) = crate::read_wave_format(mem, wfx_va)
+                {
+                    let mut guard = st.lock().unwrap();
+                    if let Some(meta) = guard.buffer_meta.get_mut(&buf_va) {
+                        meta.format_tag = fmt.format_tag;
+                        meta.channels = fmt.channels.max(1) as usize;
+                        meta.sample_rate = fmt.sample_rate.max(1);
+                        meta.bits_per_sample = fmt.bits_per_sample;
+                        let voice_id = meta.voice_id;
+                        let sr = meta.sample_rate;
+                        guard.mixer.set_voice_frequency(voice_id, sr);
+                    }
                 }
                 return_with_abi(ctx, mem, Abi::Stdcall { stack_bytes: 8 }, DS_OK)?;
                 Ok(())

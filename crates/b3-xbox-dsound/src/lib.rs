@@ -206,6 +206,16 @@ impl DSoundHleState {
         let mut buf = Vec::with_capacity(frames * 2);
         self.mixer.mix_stereo_f32(frames, &mut buf);
         self.sample_clock = self.sample_clock.wrapping_add(frames as u64);
+        let peak = buf.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
+        if peak > 0.0001 {
+            static LAST_LOG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let now = self.sample_clock;
+            let prev = LAST_LOG.load(std::sync::atomic::Ordering::Relaxed);
+            if prev == 0 || now.saturating_sub(prev) >= 48_000 * 2 {
+                LAST_LOG.store(now, std::sync::atomic::Ordering::Relaxed);
+                eprintln!("TRACE dsound::mix_frames AUDIBLE peak={peak:.4} clock={now}");
+            }
+        }
         (buf, Arc::clone(&self.sink))
     }
 }

@@ -232,6 +232,11 @@ pub fn register(table: &mut DispatchTable, state: &Arc<Mutex<DSoundHleState>>) {
                     let mut guard = st.lock().unwrap();
                     create_sound_buffer_internal(&mut guard, mem, desc_va)
                 };
+                static CNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                let n = CNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if n < 10 {
+                    eprintln!("TRACE dsound::CreateSoundBuffer(#{n}) desc={desc_va:#010X} pp_buf={pp_buf:#010X} -> {res:#x?}");
+                }
                 match res {
                     Ok(handle) => {
                         if pp_buf != 0 {
@@ -318,6 +323,11 @@ pub fn register(table: &mut DispatchTable, state: &Arc<Mutex<DSoundHleState>>) {
                     let mut guard = st.lock().unwrap();
                     create_sound_buffer_internal(&mut guard, mem, desc_va)
                 };
+                static CNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                let n = CNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if n < 10 {
+                    eprintln!("TRACE dsound::CreateSoundBuffer(#{n}) desc={desc_va:#010X} pp_buf={pp_buf:#010X} -> {res:#x?}");
+                }
                 match res {
                     Ok(handle) => {
                         if pp_buf != 0 {

@@ -51,13 +51,15 @@ All addresses are guest virtual addresses from `D:\default.xbe`.
 | `0x002F563C` | `IDirectSoundBuffer_SetVolume` | `stdcall(8)` | Bound to `b3-xbox-dsound` |
 | `0x002F5674` | `IDirectSoundBuffer_Play` | `stdcall(16)` | `(pBuf, 0, dwPriority, dwFlags)`. Bound to `b3-xbox-dsound` |
 | `0x002F56B0` | `IDirectSoundBuffer_StopEx` | `stdcall(16)` | `(pBuf, rtTimeStampLo, rtTimeStampHi, dwFlags)`. Bound to `b3-xbox-dsound` |
-| `0x002F56D4` | `IDirectSoundBuffer_SetPlayRegion` | `stdcall(12)` | Bound to `b3-xbox-dsound` |
+| `0x002F56D4` | `IDirectSoundBuffer_SetLoopRegion` | `stdcall(12)` | Bound to `b3-xbox-dsound` |
 | `0x002F5730` | `IDirectSoundBuffer_SetCurrentPosition` | `stdcall(8)` | Bound to `b3-xbox-dsound` |
 | `0x002F5756` | `IDirectSoundStream_SetMixBinVolumes` | `stdcall(8)` | `(pStream, pMixBinVolumePairs)` |
 | `0x002F575B` | `IDirectSoundStream_Pause` | `stdcall(8)` | `(pStream, dwPause)` (`1` = pause, `0` = resume). Bound to `b3-xbox-dsound` |
 | `0x002F5760` | `IDirectSoundStream_FlushEx` | `stdcall(16)` | `(pStream, rtTimeStamp, dwFlags)` |
 | `0x002F6038` | `IDirectSoundBuffer_SetFrequency` | `stdcall(8)` | Bound to `b3-xbox-dsound` |
-| `0x002F60F0` | `IDirectSoundBuffer_SetBufferData` | `stdcall(12)` | Bound to `b3-xbox-dsound` |
+| `0x002F60F0` | `IDirectSoundBuffer_SetPlayRegion` | `stdcall(12)` | Bound to `b3-xbox-dsound` (offset + length inside bank) |
+| `0x002F6734` | `IDirectSoundBuffer_SetFormat` | `stdcall(8)` | `(pBuf, pWaveFormatEx)` (`0x0069` Xbox ADPCM or `0x0001` PCM). Bound to `b3-xbox-dsound` |
+| `0x002F6750` | `IDirectSoundBuffer_SetBufferData` | `stdcall(12)` | `(pBuf, pvBankBase, dwBankBytes)`. Bound to `b3-xbox-dsound` |
 | `0x002F6110` | `IDirectSoundStream_SetMixBins` | `stdcall(8)` | `(pStream, pMixBins)`. Bound to `b3-xbox-dsound` |
 | `0x002F6770` | `IDirectSoundStream_SetFormat` | `stdcall(8)` | `(pStream, pWaveFormatEx)`. Bound to `b3-xbox-dsound` |
 | `0x002F6C30` | `IDirectSound_CommitDeferredSettings` | `stdcall(4)` | Returns `S_OK` |
