@@ -110,6 +110,17 @@ fn extract_func_code<'a>(
     })
 }
 
+fn write_if_changed(path: &Path, contents: &str) -> Result<bool, RecompError> {
+    if let Ok(existing) = fs::read(path)
+        && existing == contents.as_bytes()
+    {
+        return Ok(false);
+    }
+    fs::write(path, contents)
+        .map_err(|e| RecompError(format!("failed to write {}: {e}", path.display())))?;
+    Ok(true)
+}
+
 fn emit_shard_crate(
     out_dir: &Path,
     crate_name: &str,
@@ -130,12 +141,7 @@ fn emit_shard_crate(
     let _ = writeln!(shard_cargo, "[dependencies]");
     let _ = writeln!(shard_cargo, "b3-runtime = {{ workspace = true }}");
 
-    fs::write(shard_dir.join("Cargo.toml"), shard_cargo).map_err(|e| {
-        RecompError(format!(
-            "failed to write {}/Cargo.toml: {e}",
-            shard_dir.display()
-        ))
-    })?;
+    write_if_changed(&shard_dir.join("Cargo.toml"), &shard_cargo)?;
 
     let mut lib_rs = String::new();
     let _ = writeln!(lib_rs, "//! Auto-generated lifted shard `{crate_name}`.");
@@ -172,8 +178,7 @@ fn emit_shard_crate(
         }
 
         let mod_path = src_dir.join(format!("{mod_name}.rs"));
-        fs::write(&mod_path, mod_src)
-            .map_err(|e| RecompError(format!("failed to write {}: {e}", mod_path.display())))?;
+        write_if_changed(&mod_path, &mod_src)?;
     }
 
     if !mod_decls.is_empty() {
@@ -192,12 +197,7 @@ fn emit_shard_crate(
         let _ = writeln!(lib_rs, "}}");
     }
 
-    fs::write(src_dir.join("lib.rs"), lib_rs).map_err(|e| {
-        RecompError(format!(
-            "failed to write {}/src/lib.rs: {e}",
-            shard_dir.display()
-        ))
-    })?;
+    write_if_changed(&src_dir.join("lib.rs"), &lib_rs)?;
 
     Ok(())
 }
@@ -220,12 +220,7 @@ fn emit_index_crate(out_dir: &Path, shard_names: &[String]) -> Result<(), Recomp
         let _ = writeln!(cargo, "{name} = {{ path = \"../{name}\" }}");
     }
 
-    fs::write(index_dir.join("Cargo.toml"), cargo).map_err(|e| {
-        RecompError(format!(
-            "failed to write {}/Cargo.toml: {e}",
-            index_dir.display()
-        ))
-    })?;
+    write_if_changed(&index_dir.join("Cargo.toml"), &cargo)?;
 
     let mut lib_rs = String::new();
     let _ = writeln!(
@@ -243,12 +238,7 @@ fn emit_index_crate(out_dir: &Path, shard_names: &[String]) -> Result<(), Recomp
     }
     let _ = writeln!(lib_rs, "}}");
 
-    fs::write(src_dir.join("lib.rs"), lib_rs).map_err(|e| {
-        RecompError(format!(
-            "failed to write {}/src/lib.rs: {e}",
-            index_dir.display()
-        ))
-    })?;
+    write_if_changed(&src_dir.join("lib.rs"), &lib_rs)?;
 
     Ok(())
 }
@@ -270,13 +260,17 @@ fn emit_workspace_cargo_toml(
     let _ = writeln!(cargo);
     let _ = writeln!(cargo, "[workspace.dependencies]");
     let _ = writeln!(cargo, "b3-runtime = {{ path = \"{b3_runtime_toml}\" }}");
+    let _ = writeln!(cargo);
+    let _ = writeln!(cargo, "# Disable DWARF debuginfo for generated lifted shards only;");
+    let _ = writeln!(cargo, "# handwritten crates keep default dev debuginfo.");
+    for name in shard_names {
+        let _ = writeln!(cargo, "[profile.dev.package.{name}]");
+        let _ = writeln!(cargo, "debug = 0");
+    }
+    let _ = writeln!(cargo, "[profile.dev.package.b3-lifted-index]");
+    let _ = writeln!(cargo, "debug = 0");
 
-    fs::write(out_dir.join("Cargo.toml"), cargo).map_err(|e| {
-        RecompError(format!(
-            "failed to write {}/Cargo.toml: {e}",
-            out_dir.display()
-        ))
-    })?;
+    write_if_changed(&out_dir.join("Cargo.toml"), &cargo)?;
 
     Ok(())
 }
@@ -386,6 +380,9 @@ mod tests {
         assert!(root_cargo.contains("\"b3-lifted-01\""));
         assert!(root_cargo.contains("\"b3-lifted-index\""));
         assert!(root_cargo.contains("b3-runtime"));
+        assert!(root_cargo.contains("[profile.dev.package.b3-lifted-00]\ndebug = 0"));
+        assert!(root_cargo.contains("[profile.dev.package.b3-lifted-01]\ndebug = 0"));
+        assert!(root_cargo.contains("[profile.dev.package.b3-lifted-index]\ndebug = 0"));
 
         // 130 functions across 2 shards = 65 functions per shard -> 2 submodules (64 + 1).
         for shard_name in ["b3-lifted-00", "b3-lifted-01"] {
@@ -420,6 +417,12 @@ mod tests {
         assert!(index_lib.contains("pub fn register_all(table: &mut DispatchTable)"));
         assert!(index_lib.contains("b3_lifted_00::register_shard(table);"));
         assert!(index_lib.contains("b3_lifted_01::register_shard(table);"));
+
+        // Verify write_if_changed skips rewriting identical contents.
+        let mod_path = out_dir.join("b3-lifted-00/src/mod_000.rs");
+        let existing = fs::read_to_string(&mod_path).unwrap();
+        assert!(!write_if_changed(&mod_path, &existing).unwrap());
+        assert!(write_if_changed(&mod_path, &format!("{existing}// changed\n")).unwrap());
 
         let _ = fs::remove_dir_all(&out_dir);
     }
