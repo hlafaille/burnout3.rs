@@ -128,6 +128,7 @@ pub struct CpuContext {
     pub fpu: FpuState,
 
     pub xmm: [[u32; 4]; 8],
+    pub mm: [u64; 8],
     pub mxcsr: u32,
 
     pub fs_base: u32,
@@ -156,6 +157,7 @@ impl CpuContext {
             df: false,
             fpu: FpuState::new(),
             xmm: [[0; 4]; 8],
+            mm: [0; 8],
             mxcsr: DEFAULT_MXCSR,
             fs_base: 0,
             thread_id: 0,

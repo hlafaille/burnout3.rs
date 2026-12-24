@@ -410,6 +410,8 @@ fn lower_instruction(
         Mnemonic::Sar => Lowered::one(lower_shift(insn, ShiftOp::Sar)),
         Mnemonic::Rol => Lowered::one(lower_rotate(insn, false)),
         Mnemonic::Ror => Lowered::one(lower_rotate(insn, true)),
+        Mnemonic::Rcl => Lowered::one(lower_rotate_carry(insn, false)),
+        Mnemonic::Rcr => Lowered::one(lower_rotate_carry(insn, true)),
         Mnemonic::Shld => Lowered::one(lower_double_shift(insn, false)),
         Mnemonic::Shrd => Lowered::one(lower_double_shift(insn, true)),
         Mnemonic::Bsf => Lowered::one(lower_bit_scan(insn, false)),
@@ -831,6 +833,24 @@ fn lower_rotate(insn: &Instruction, right: bool) -> String {
     };
     format!(
         "{{ let _a = {dst}; let _c = ({cnt} & 0x1F) as u32; if _c != 0 {{ let _r = _a.{fn_name}(_c); ctx.cf = {cf_expr}; {w} }} }}"
+    )
+}
+
+fn lower_rotate_carry(insn: &Instruction, right: bool) -> String {
+    let bits = operand_bits(insn, 0);
+    let dst = read_op_expr(insn, 0, bits);
+    let cnt = read_op_expr(insn, 1, 8);
+    let uty = int_ty(bits);
+    let sign_mask = sign_bit(bits);
+    let w = write_op_stmt(insn, 0, bits, "_r");
+    let mod_n = bits + 1;
+    let step = if right {
+        format!("let _lsb = (_r & 1) != 0; _r = (_r >> 1) | (if _cf {{ {sign_mask:#x} }} else {{ 0 }}); _cf = _lsb;")
+    } else {
+        format!("let _msb = (_r & {sign_mask:#x}) != 0; _r = (_r << 1) | (if _cf {{ 1 }} else {{ 0 }}); _cf = _msb;")
+    };
+    format!(
+        "{{ let mut _r = ({dst}) as {uty}; let mut _cf = ctx.cf; let _c = (({cnt} & 0x1F) as u32) % {mod_n}; for _ in 0.._c {{ {step} }} ctx.cf = _cf; {w} }}"
     )
 }
 

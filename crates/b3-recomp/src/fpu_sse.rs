@@ -172,7 +172,7 @@ pub fn lower_fpu_or_sse(insn: &Instruction) -> Option<String> {
         }
 
         // --- SSE1 data movement ---
-        Mnemonic::Movaps | Mnemonic::Movups => Some(lower_movps(insn)),
+        Mnemonic::Movaps | Mnemonic::Movups | Mnemonic::Movntps => Some(lower_movps(insn)),
         Mnemonic::Movss => Some(lower_movss(insn)),
         Mnemonic::Movlps => Some(lower_movlps(insn)),
         Mnemonic::Movhps => Some(lower_movhps(insn)),
@@ -220,8 +220,46 @@ pub fn lower_fpu_or_sse(insn: &Instruction) -> Option<String> {
         Mnemonic::Orps => Some(lower_ps_bitop(insn, "|")),
         Mnemonic::Andnps => Some(lower_ps_andn(insn)),
 
-        // --- SSE1 compare / convert ---
+        // --- SSE1 / MMX compare / convert ---
+        Mnemonic::Movq => Some(lower_movq(insn)),
+        Mnemonic::Movd => Some(lower_movd(insn)),
+        Mnemonic::Pxor => Some(lower_mmx_bitop(insn, "^")),
+        Mnemonic::Pand => Some(lower_mmx_bitop(insn, "&")),
+        Mnemonic::Por => Some(lower_mmx_bitop(insn, "|")),
+        Mnemonic::Paddd => Some(lower_mmx_paddd(insn)),
+        Mnemonic::Psrad => Some(lower_mmx_psrad(insn)),
+        Mnemonic::Psraw => Some(lower_mmx_psraw(insn)),
+        Mnemonic::Psrlw => Some(lower_mmx_psrlw(insn)),
+        Mnemonic::Psrlq => Some(lower_mmx_psrlq(insn)),
+        Mnemonic::Psllw => Some(lower_mmx_psllw(insn)),
+        Mnemonic::Pslld => Some(lower_mmx_pslld(insn)),
+        Mnemonic::Psllq => Some(lower_mmx_psllq(insn)),
+        Mnemonic::Paddw => Some(lower_mmx_paddw(insn)),
+        Mnemonic::Psubb => Some(lower_mmx_psubb(insn)),
+        Mnemonic::Psubd => Some(lower_mmx_psubd(insn)),
+        Mnemonic::Pcmpgtd => Some(lower_mmx_pcmpgtd(insn)),
+        Mnemonic::Pcmpeqb => Some(lower_mmx_pcmpeqb(insn)),
+        Mnemonic::Pcmpeqd => Some(lower_mmx_pcmpeqd(insn)),
+        Mnemonic::Pandn => Some(lower_mmx_pandn(insn)),
+        Mnemonic::Movntq => Some(lower_movq(insn)),
+        Mnemonic::Pmaddwd => Some(lower_mmx_pmaddwd(insn)),
+        Mnemonic::Pavgb => Some(lower_mmx_pavgb(insn)),
+        Mnemonic::Pmovmskb => Some(lower_mmx_pmovmskb(insn)),
+        Mnemonic::Pshufw => Some(lower_mmx_pshufw(insn)),
+        Mnemonic::Pminub => Some(lower_mmx_pminub(insn)),
+        Mnemonic::Punpcklbw => Some(lower_mmx_punpcklbw(insn)),
+        Mnemonic::Punpckhbw => Some(lower_mmx_punpckhbw(insn)),
+        Mnemonic::Punpcklwd => Some(lower_mmx_punpcklwd(insn)),
+        Mnemonic::Punpckhwd => Some(lower_mmx_punpckhwd(insn)),
+        Mnemonic::Punpckldq => Some(lower_mmx_punpckldq(insn)),
+        Mnemonic::Packssdw => Some(lower_mmx_packssdw(insn)),
+        Mnemonic::Packsswb => Some(lower_mmx_packsswb(insn)),
+        Mnemonic::Cvtpi2ps => Some(lower_cvtpi2ps(insn)),
+        Mnemonic::Cvttps2pi => Some(lower_cvttps2pi(insn)),
         Mnemonic::Ucomiss | Mnemonic::Comiss => Some(lower_ucomiss(insn)),
+        Mnemonic::Cmpss => Some(lower_cmpss(insn)),
+        Mnemonic::Cmpps => Some(lower_cmpps(insn)),
+        Mnemonic::Movmskps => Some(lower_movmskps(insn)),
         Mnemonic::Cvtsi2ss => Some(lower_cvtsi2ss(insn)),
         Mnemonic::Cvttss2si | Mnemonic::Cvtss2si => Some(lower_cvttss2si(insn)),
 
@@ -680,6 +718,365 @@ fn lower_ps_bitop(insn: &Instruction, op: &str) -> String {
     format!(
         "{{ let _a = ctx.xmm[{dst}]; let _b = {src}; for _i in 0..4 {{ ctx.xmm[{dst}][_i] = _a[_i] {op} _b[_i]; }} }}"
     )
+}
+
+fn mm_index(reg: Register) -> usize {
+    match reg {
+        Register::MM0 => 0,
+        Register::MM1 => 1,
+        Register::MM2 => 2,
+        Register::MM3 => 3,
+        Register::MM4 => 4,
+        Register::MM5 => 5,
+        Register::MM6 => 6,
+        Register::MM7 => 7,
+        _ => 0,
+    }
+}
+
+fn read_mm_or_mem_u64(insn: &Instruction, op: u32) -> String {
+    if insn.op_kind(op) == OpKind::Register {
+        format!("ctx.mm[{}]", mm_index(insn.op_register(op)))
+    } else {
+        let addr = effective_addr_expr(insn);
+        read_mem_expr(&addr, 64, is_fs_override(insn))
+    }
+}
+
+fn lower_movq(insn: &Instruction) -> String {
+    if insn.op0_kind() == OpKind::Register {
+        let dst = mm_index(insn.op0_register());
+        let src = read_mm_or_mem_u64(insn, 1);
+        format!("ctx.mm[{dst}] = {src};")
+    } else {
+        let src = mm_index(insn.op1_register());
+        let addr = effective_addr_expr(insn);
+        write_mem_stmt(&addr, 64, is_fs_override(insn), &format!("ctx.mm[{src}]"))
+    }
+}
+
+fn lower_movd(insn: &Instruction) -> String {
+    if insn.op0_kind() == OpKind::Register
+        && matches!(
+            insn.op0_register(),
+            Register::MM0
+                | Register::MM1
+                | Register::MM2
+                | Register::MM3
+                | Register::MM4
+                | Register::MM5
+                | Register::MM6
+                | Register::MM7
+        )
+    {
+        let dst = mm_index(insn.op0_register());
+        let src = if insn.op1_kind() == OpKind::Register {
+            crate::lifter::read_reg_expr(insn.op1_register())
+        } else {
+            let addr = effective_addr_expr(insn);
+            read_mem_expr(&addr, 32, is_fs_override(insn))
+        };
+        format!("ctx.mm[{dst}] = ({src}) as u64;")
+    } else {
+        let src = mm_index(insn.op1_register());
+        let val = format!("(ctx.mm[{src}] as u32)");
+        if insn.op0_kind() == OpKind::Register {
+            crate::lifter::write_reg_stmt(insn.op0_register(), &val)
+        } else {
+            let addr = effective_addr_expr(insn);
+            write_mem_stmt(&addr, 32, is_fs_override(insn), &val)
+        }
+    }
+}
+
+fn lower_mmx_bitop(insn: &Instruction, op: &str) -> String {
+    let dst = mm_index(insn.op0_register());
+    let src = read_mm_or_mem_u64(insn, 1);
+    format!("{{ let _b = {src}; ctx.mm[{dst}] = ctx.mm[{dst}] {op} _b; }}")
+}
+
+fn lower_mmx_paddd(insn: &Instruction) -> String {
+    let dst = mm_index(insn.op0_register());
+    let src = read_mm_or_mem_u64(insn, 1);
+    format!(
+        "{{ let _a = ctx.mm[{dst}]; let _b = {src}; let _l = (_a as u32).wrapping_add(_b as u32); let _h = ((_a >> 32) as u32).wrapping_add((_b >> 32) as u32); ctx.mm[{dst}] = (_l as u64) | ((_h as u64) << 32); }}"
+    )
+}
+
+fn lower_mmx_psrad(insn: &Instruction) -> String {
+    let dst = mm_index(insn.op0_register());
+    let cnt = if insn.op1_kind() == OpKind::Immediate8 {
+        format!("{}u32", insn.immediate8())
+    } else {
+        format!("({} as u32)", read_mm_or_mem_u64(insn, 1))
+    };
+    format!(
+        "{{ let _a = ctx.mm[{dst}]; let _c = {cnt}; let _l = if _c >= 32 {{ ((_a as i32) >> 31) as u32 }} else {{ ((_a as i32) >> _c) as u32 }}; let _h = if _c >= 32 {{ (((_a >> 32) as i32) >> 31) as u32 }} else {{ (((_a >> 32) as i32) >> _c) as u32 }}; ctx.mm[{dst}] = (_l as u64) | ((_h as u64) << 32); }}"
+    )
+}
+
+fn lower_mmx_pminub(insn: &Instruction) -> String {
+    let dst = mm_index(insn.op0_register());
+    let src = read_mm_or_mem_u64(insn, 1);
+    format!(
+        "{{ let _a = ctx.mm[{dst}].to_le_bytes(); let _b = ({src}).to_le_bytes(); let mut _r = [0u8; 8]; for _i in 0..8 {{ _r[_i] = _a[_i].min(_b[_i]); }} ctx.mm[{dst}] = u64::from_le_bytes(_r); }}"
+    )
+}
+
+fn lower_mmx_punpcklbw(insn: &Instruction) -> String {
+    let dst = mm_index(insn.op0_register());
+    let src = read_mm_or_mem_u64(insn, 1);
+    format!(
+        "{{ let _a = ctx.mm[{dst}].to_le_bytes(); let _b = ({src}).to_le_bytes(); ctx.mm[{dst}] = u64::from_le_bytes([_a[0], _b[0], _a[1], _b[1], _a[2], _b[2], _a[3], _b[3]]); }}"
+    )
+}
+
+fn lower_mmx_punpcklwd(insn: &Instruction) -> String {
+    let dst = mm_index(insn.op0_register());
+    let src = read_mm_or_mem_u64(insn, 1);
+    format!(
+        "{{ let _a = ctx.mm[{dst}]; let _b = {src}; let _r = ((_a & 0xFFFF) | ((_b & 0xFFFF) << 16) | (((_a >> 16) & 0xFFFF) << 32) | (((_b >> 16) & 0xFFFF) << 48)); ctx.mm[{dst}] = _r; }}"
+    )
+}
+
+fn lower_mmx_packssdw(insn: &Instruction) -> String {
+    let dst = mm_index(insn.op0_register());
+    let src = read_mm_or_mem_u64(insn, 1);
+    format!(
+        "{{ let _a = ctx.mm[{dst}]; let _b = {src}; let _c = |v: i32| v.clamp(i16::MIN as i32, i16::MAX as i32) as i16 as u16 as u64; ctx.mm[{dst}] = _c(_a as i32) | (_c((_a >> 32) as i32) << 16) | (_c(_b as i32) << 32) | (_c((_b >> 32) as i32) << 48); }}"
+    )
+}
+
+fn lower_mmx_packsswb(insn: &Instruction) -> String {
+    let dst = mm_index(insn.op0_register());
+    let src = read_mm_or_mem_u64(insn, 1);
+    format!(
+        "{{ let _a = ctx.mm[{dst}]; let _b = {src}; let _c = |v: i16| v.clamp(i8::MIN as i16, i8::MAX as i16) as i8 as u8 as u64; ctx.mm[{dst}] = _c(_a as i16) | (_c((_a >> 16) as i16) << 8) | (_c((_a >> 32) as i16) << 16) | (_c((_a >> 48) as i16) << 24) | (_c(_b as i16) << 32) | (_c((_b >> 16) as i16) << 40) | (_c((_b >> 32) as i16) << 48) | (_c((_b >> 48) as i16) << 56); }}"
+    )
+}
+
+fn mmx_shift_cnt(insn: &Instruction) -> String {
+    if insn.op1_kind() == OpKind::Immediate8 {
+        format!("{}u32", insn.immediate8())
+    } else {
+        format!("({} as u32)", read_mm_or_mem_u64(insn, 1))
+    }
+}
+
+fn lower_mmx_paddw(insn: &Instruction) -> String {
+    let dst = mm_index(insn.op0_register());
+    let src = read_mm_or_mem_u64(insn, 1);
+    format!(
+        "{{ let _a = ctx.mm[{dst}]; let _b = {src}; let mut _r = 0u64; for _i in 0..4 {{ let _s = _i * 16; _r |= (((_a >> _s) as u16).wrapping_add((_b >> _s) as u16) as u64) << _s; }} ctx.mm[{dst}] = _r; }}"
+    )
+}
+
+fn lower_mmx_psubb(insn: &Instruction) -> String {
+    let dst = mm_index(insn.op0_register());
+    let src = read_mm_or_mem_u64(insn, 1);
+    format!(
+        "{{ let _a = ctx.mm[{dst}].to_le_bytes(); let _b = ({src}).to_le_bytes(); let mut _r = [0u8; 8]; for _i in 0..8 {{ _r[_i] = _a[_i].wrapping_sub(_b[_i]); }} ctx.mm[{dst}] = u64::from_le_bytes(_r); }}"
+    )
+}
+
+fn lower_mmx_psubd(insn: &Instruction) -> String {
+    let dst = mm_index(insn.op0_register());
+    let src = read_mm_or_mem_u64(insn, 1);
+    format!(
+        "{{ let _a = ctx.mm[{dst}]; let _b = {src}; let _l = (_a as u32).wrapping_sub(_b as u32); let _h = ((_a >> 32) as u32).wrapping_sub((_b >> 32) as u32); ctx.mm[{dst}] = (_l as u64) | ((_h as u64) << 32); }}"
+    )
+}
+
+fn lower_mmx_pcmpgtd(insn: &Instruction) -> String {
+    let dst = mm_index(insn.op0_register());
+    let src = read_mm_or_mem_u64(insn, 1);
+    format!(
+        "{{ let _a = ctx.mm[{dst}]; let _b = {src}; let _l = if (_a as i32) > (_b as i32) {{ 0xFFFF_FFFFu32 }} else {{ 0 }}; let _h = if ((_a >> 32) as i32) > ((_b >> 32) as i32) {{ 0xFFFF_FFFFu32 }} else {{ 0 }}; ctx.mm[{dst}] = (_l as u64) | ((_h as u64) << 32); }}"
+    )
+}
+
+fn lower_mmx_pcmpeqb(insn: &Instruction) -> String {
+    let dst = mm_index(insn.op0_register());
+    let src = read_mm_or_mem_u64(insn, 1);
+    format!(
+        "{{ let _a = ctx.mm[{dst}].to_le_bytes(); let _b = ({src}).to_le_bytes(); let mut _r = [0u8; 8]; for _i in 0..8 {{ _r[_i] = if _a[_i] == _b[_i] {{ 0xFF }} else {{ 0 }}; }} ctx.mm[{dst}] = u64::from_le_bytes(_r); }}"
+    )
+}
+
+fn lower_mmx_pcmpeqd(insn: &Instruction) -> String {
+    let dst = mm_index(insn.op0_register());
+    let src = read_mm_or_mem_u64(insn, 1);
+    format!(
+        "{{ let _a = ctx.mm[{dst}]; let _b = {src}; let _l = if (_a as u32) == (_b as u32) {{ 0xFFFF_FFFFu32 }} else {{ 0 }}; let _h = if ((_a >> 32) as u32) == ((_b >> 32) as u32) {{ 0xFFFF_FFFFu32 }} else {{ 0 }}; ctx.mm[{dst}] = (_l as u64) | ((_h as u64) << 32); }}"
+    )
+}
+
+fn lower_mmx_pandn(insn: &Instruction) -> String {
+    let dst = mm_index(insn.op0_register());
+    let src = read_mm_or_mem_u64(insn, 1);
+    format!("{{ let _b = {src}; ctx.mm[{dst}] = (!ctx.mm[{dst}]) & _b; }}")
+}
+
+fn lower_mmx_psraw(insn: &Instruction) -> String {
+    let dst = mm_index(insn.op0_register());
+    let cnt = mmx_shift_cnt(insn);
+    format!(
+        "{{ let _a = ctx.mm[{dst}]; let _c = ({cnt}).min(15); let mut _r = 0u64; for _i in 0..4 {{ let _s = _i * 16; let _w = ((_a >> _s) as i16) >> _c; _r |= (_w as u16 as u64) << _s; }} ctx.mm[{dst}] = _r; }}"
+    )
+}
+
+fn lower_mmx_psrlw(insn: &Instruction) -> String {
+    let dst = mm_index(insn.op0_register());
+    let cnt = mmx_shift_cnt(insn);
+    format!(
+        "{{ let _a = ctx.mm[{dst}]; let _c = {cnt}; let mut _r = 0u64; if _c < 16 {{ for _i in 0..4 {{ let _s = _i * 16; let _w = ((_a >> _s) as u16) >> _c; _r |= (_w as u64) << _s; }} }} ctx.mm[{dst}] = _r; }}"
+    )
+}
+
+fn lower_mmx_psllw(insn: &Instruction) -> String {
+    let dst = mm_index(insn.op0_register());
+    let cnt = mmx_shift_cnt(insn);
+    format!(
+        "{{ let _a = ctx.mm[{dst}]; let _c = {cnt}; let mut _r = 0u64; if _c < 16 {{ for _i in 0..4 {{ let _s = _i * 16; let _w = ((_a >> _s) as u16) << _c; _r |= (_w as u64) << _s; }} }} ctx.mm[{dst}] = _r; }}"
+    )
+}
+
+fn lower_mmx_pslld(insn: &Instruction) -> String {
+    let dst = mm_index(insn.op0_register());
+    let cnt = mmx_shift_cnt(insn);
+    format!(
+        "{{ let _a = ctx.mm[{dst}]; let _c = {cnt}; if _c >= 32 {{ ctx.mm[{dst}] = 0; }} else {{ let _l = (_a as u32) << _c; let _h = ((_a >> 32) as u32) << _c; ctx.mm[{dst}] = (_l as u64) | ((_h as u64) << 32); }} }}"
+    )
+}
+
+fn lower_mmx_psrlq(insn: &Instruction) -> String {
+    let dst = mm_index(insn.op0_register());
+    let cnt = mmx_shift_cnt(insn);
+    format!("{{ let _c = {cnt}; ctx.mm[{dst}] = if _c >= 64 {{ 0 }} else {{ ctx.mm[{dst}] >> _c }}; }}")
+}
+
+fn lower_mmx_psllq(insn: &Instruction) -> String {
+    let dst = mm_index(insn.op0_register());
+    let cnt = mmx_shift_cnt(insn);
+    format!("{{ let _c = {cnt}; ctx.mm[{dst}] = if _c >= 64 {{ 0 }} else {{ ctx.mm[{dst}] << _c }}; }}")
+}
+
+fn lower_mmx_pmaddwd(insn: &Instruction) -> String {
+    let dst = mm_index(insn.op0_register());
+    let src = read_mm_or_mem_u64(insn, 1);
+    format!(
+        "{{ let _a = ctx.mm[{dst}]; let _b = {src}; let _p0 = ((_a as i16 as i32) * (_b as i16 as i32)).wrapping_add(((_a >> 16) as i16 as i32) * ((_b >> 16) as i16 as i32)); let _p1 = (((_a >> 32) as i16 as i32) * ((_b >> 32) as i16 as i32)).wrapping_add(((_a >> 48) as i16 as i32) * ((_b >> 48) as i16 as i32)); ctx.mm[{dst}] = (_p0 as u32 as u64) | ((_p1 as u32 as u64) << 32); }}"
+    )
+}
+
+fn lower_mmx_pavgb(insn: &Instruction) -> String {
+    let dst = mm_index(insn.op0_register());
+    let src = read_mm_or_mem_u64(insn, 1);
+    format!(
+        "{{ let _a = ctx.mm[{dst}].to_le_bytes(); let _b = ({src}).to_le_bytes(); let mut _r = [0u8; 8]; for _i in 0..8 {{ _r[_i] = (((_a[_i] as u16) + (_b[_i] as u16) + 1) >> 1) as u8; }} ctx.mm[{dst}] = u64::from_le_bytes(_r); }}"
+    )
+}
+
+fn lower_mmx_pmovmskb(insn: &Instruction) -> String {
+    let src = mm_index(insn.op1_register());
+    let expr = format!(
+        "{{ let _b = ctx.mm[{src}].to_le_bytes(); let mut _m = 0u32; for _i in 0..8 {{ _m |= (((_b[_i] >> 7) as u32) << _i); }} _m }}"
+    );
+    crate::lifter::write_reg_stmt(insn.op0_register(), &expr)
+}
+
+fn lower_mmx_pshufw(insn: &Instruction) -> String {
+    let dst = mm_index(insn.op0_register());
+    let src = read_mm_or_mem_u64(insn, 1);
+    let imm = insn.immediate8();
+    let w0 = (imm & 3) * 16;
+    let w1 = ((imm >> 2) & 3) * 16;
+    let w2 = ((imm >> 4) & 3) * 16;
+    let w3 = ((imm >> 6) & 3) * 16;
+    format!(
+        "{{ let _b = {src}; ctx.mm[{dst}] = (((_b >> {w0}) & 0xFFFF)) | (((_b >> {w1}) & 0xFFFF) << 16) | (((_b >> {w2}) & 0xFFFF) << 32) | (((_b >> {w3}) & 0xFFFF) << 48); }}"
+    )
+}
+
+fn lower_mmx_punpckhbw(insn: &Instruction) -> String {
+    let dst = mm_index(insn.op0_register());
+    let src = read_mm_or_mem_u64(insn, 1);
+    format!(
+        "{{ let _a = ctx.mm[{dst}].to_le_bytes(); let _b = ({src}).to_le_bytes(); ctx.mm[{dst}] = u64::from_le_bytes([_a[4], _b[4], _a[5], _b[5], _a[6], _b[6], _a[7], _b[7]]); }}"
+    )
+}
+
+fn lower_mmx_punpckhwd(insn: &Instruction) -> String {
+    let dst = mm_index(insn.op0_register());
+    let src = read_mm_or_mem_u64(insn, 1);
+    format!(
+        "{{ let _a = ctx.mm[{dst}]; let _b = {src}; ctx.mm[{dst}] = (((_a >> 32) & 0xFFFF) | (((_b >> 32) & 0xFFFF) << 16) | (((_a >> 48) & 0xFFFF) << 32) | (((_b >> 48) & 0xFFFF) << 48)); }}"
+    )
+}
+
+fn lower_mmx_punpckldq(insn: &Instruction) -> String {
+    let dst = mm_index(insn.op0_register());
+    let src = read_mm_or_mem_u64(insn, 1);
+    format!(
+        "{{ let _a = ctx.mm[{dst}]; let _b = {src}; ctx.mm[{dst}] = (_a & 0xFFFF_FFFF) | ((_b & 0xFFFF_FFFF) << 32); }}"
+    )
+}
+
+fn lower_cvtpi2ps(insn: &Instruction) -> String {
+    let dst = xmm_index(insn.op0_register());
+    let src = read_mm_or_mem_u64(insn, 1);
+    format!(
+        "{{ let _b = {src}; ctx.xmm[{dst}][0] = ((_b as i32) as f32).to_bits(); ctx.xmm[{dst}][1] = (((_b >> 32) as i32) as f32).to_bits(); }}"
+    )
+}
+
+fn lower_cvttps2pi(insn: &Instruction) -> String {
+    let dst = mm_index(insn.op0_register());
+    let src = read_xmm_or_mem_expr(insn, 1);
+    format!(
+        "{{ let _b = {src}; let _l = (f32::from_bits(_b[0]) as i32 as u32) as u64; let _h = (f32::from_bits(_b[1]) as i32 as u32) as u64; ctx.mm[{dst}] = _l | (_h << 32); }}"
+    )
+}
+
+fn sse_cmp_expr(a: &str, b: &str, pred: u8) -> String {
+    match pred & 7 {
+        0 => format!("({a} == {b})"),
+        1 => format!("({a} < {b})"),
+        2 => format!("({a} <= {b})"),
+        3 => format!("({a}.is_nan() || {b}.is_nan())"),
+        4 => format!("({a} != {b})"),
+        5 => format!("!({a} < {b})"),
+        6 => format!("!({a} <= {b})"),
+        _ => format!("(!{a}.is_nan() && !{b}.is_nan())"),
+    }
+}
+
+fn lower_cmpss(insn: &Instruction) -> String {
+    let dst = xmm_index(insn.op0_register());
+    let src = read_ss_or_mem_expr(insn, 1);
+    let pred = insn.immediate8();
+    let cond = sse_cmp_expr("f32::from_bits(_a)", "f32::from_bits(_b)", pred);
+    format!(
+        "{{ let _a = ctx.xmm[{dst}][0]; let _b = {src}; ctx.xmm[{dst}][0] = if {cond} {{ 0xFFFF_FFFF }} else {{ 0 }}; }}"
+    )
+}
+
+fn lower_cmpps(insn: &Instruction) -> String {
+    let dst = xmm_index(insn.op0_register());
+    let src = read_xmm_or_mem_expr(insn, 1);
+    let pred = insn.immediate8();
+    let cond = sse_cmp_expr("f32::from_bits(_a[_i])", "f32::from_bits(_b[_i])", pred);
+    format!(
+        "{{ let _a = ctx.xmm[{dst}]; let _b = {src}; for _i in 0..4 {{ ctx.xmm[{dst}][_i] = if {cond} {{ 0xFFFF_FFFF }} else {{ 0 }}; }} }}"
+    )
+}
+
+fn lower_movmskps(insn: &Instruction) -> String {
+    let src = xmm_index(insn.op1_register());
+    let val = format!(
+        "(((ctx.xmm[{src}][0] >> 31) & 1) | (((ctx.xmm[{src}][1] >> 31) & 1) << 1) | (((ctx.xmm[{src}][2] >> 31) & 1) << 2) | (((ctx.xmm[{src}][3] >> 31) & 1) << 3))"
+    );
+    crate::lifter::write_reg_stmt(insn.op0_register(), &val)
 }
 
 fn lower_ucomiss(insn: &Instruction) -> String {

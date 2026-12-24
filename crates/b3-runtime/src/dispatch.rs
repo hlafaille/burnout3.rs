@@ -181,7 +181,20 @@ impl DispatchTable {
             return Ok(());
         }
 
-        match self.by_va.get(&target_va) {
+        thread_local! {
+            static CALL_RING: std::cell::RefCell<std::collections::VecDeque<u32>> =
+                std::cell::RefCell::new(std::collections::VecDeque::with_capacity(24));
+            static TRACE_DUMPED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
+        CALL_RING.with(|r| {
+            let mut q = r.borrow_mut();
+            if q.len() >= 20 {
+                q.pop_front();
+            }
+            q.push_back(target_va);
+        });
+
+        let res = match self.by_va.get(&target_va) {
             Some(DispatchTarget::Recompiled(f)) => f(ctx, mem, self),
             Some(DispatchTarget::Native(f)) => f(ctx, mem, self),
             None => {
@@ -191,7 +204,17 @@ impl DispatchTable {
                     caller_va,
                 })
             }
+        };
+        if let Err(ref trap) = res {
+            if !TRACE_DUMPED.with(|d| d.replace(true)) {
+                CALL_RING.with(|r| {
+                    let q = r.borrow();
+                    let list: Vec<String> = q.iter().map(|va| format!("{va:#010X}")).collect();
+                    eprintln!("TRAP BACKTRACE ({trap}): recent=[{}]", list.join(" -> "));
+                });
+            }
         }
+        res
     }
 
     /// Reentrantly calls guest function `target_va` with `args` using `abi`.

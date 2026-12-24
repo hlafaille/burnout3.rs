@@ -418,6 +418,52 @@ pub fn register(table: &mut DispatchTable, kernel: Arc<XboxKernelState>) {
         }),
     );
 
+    // RtlTimeToTimeFields (305): stdcall(2) = 8 bytes
+    // (PLARGE_INTEGER Time, PTIME_FIELDS TimeFields)
+    table.register_native_symbol(
+        "xboxkrnl::ordinal_305",
+        Arc::new(move |ctx, mem, _table| {
+            let time_ptr = read_stack_arg(ctx, mem, 0)?;
+            let fields_ptr = read_stack_arg(ctx, mem, 1)?;
+            if time_ptr != 0 && fields_ptr != 0 {
+                let lo = mem.read_u32(time_ptr)? as u64;
+                let hi = mem.read_u32(time_ptr.wrapping_add(4))? as u64;
+                let ft = lo | (hi << 32);
+                let total_ms = ft / 10_000;
+                let ms = (total_ms % 1000) as i16;
+                let total_secs = total_ms / 1000;
+                let sec = (total_secs % 60) as i16;
+                let total_mins = total_secs / 60;
+                let min = (total_mins % 60) as i16;
+                let total_hours = total_mins / 60;
+                let hour = (total_hours % 24) as i16;
+                let total_days = (total_hours / 24) as i64;
+                let weekday = ((total_days + 1) % 7) as i16; // 1601-01-01 was Monday (1)
+                // Howard Hinnant civil_from_days shifted from 1601-01-01 to 1970-01-01 (134774 days).
+                let z = total_days - 134_774 + 719_468;
+                let era = z.div_euclid(146_097);
+                let doe = z - era * 146_097;
+                let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+                let y = yoe + era * 400;
+                let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+                let mp = (5 * doy + 2) / 153;
+                let day = (doy - (153 * mp + 2) / 5 + 1) as i16;
+                let month = (if mp < 10 { mp + 3 } else { mp - 9 }) as i16;
+                let year = (if month <= 2 { y + 1 } else { y }) as i16;
+                mem.write_u16(fields_ptr, year as u16)?;
+                mem.write_u16(fields_ptr.wrapping_add(2), month as u16)?;
+                mem.write_u16(fields_ptr.wrapping_add(4), day as u16)?;
+                mem.write_u16(fields_ptr.wrapping_add(6), hour as u16)?;
+                mem.write_u16(fields_ptr.wrapping_add(8), min as u16)?;
+                mem.write_u16(fields_ptr.wrapping_add(10), sec as u16)?;
+                mem.write_u16(fields_ptr.wrapping_add(12), ms as u16)?;
+                mem.write_u16(fields_ptr.wrapping_add(14), weekday as u16)?;
+            }
+            return_with_abi(ctx, mem, Abi::Stdcall { stack_bytes: 8 }, 0)?;
+            Ok(())
+        }),
+    );
+
     // KeQueryPerformanceCounter (126): stdcall(0) -> LARGE_INTEGER in EDX:EAX
     {
         let k = Arc::clone(&kernel);
