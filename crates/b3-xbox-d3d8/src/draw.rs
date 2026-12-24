@@ -2,7 +2,8 @@
 
 use std::sync::Arc;
 
-use b3_platform::gpu::{PrimitiveTopology, VertexAttribute, VertexFormat, VertexLayout};
+use b3_gpu_bridge::encoder::Im2dVertex;
+use b3_platform::gpu::{CullMode, PrimitiveTopology, VertexAttribute, VertexFormat, VertexLayout};
 use b3_runtime::{Abi, DispatchTable, GuestMemory, read_stack_arg, return_with_abi};
 
 use crate::D3d8Context;
@@ -209,24 +210,55 @@ pub fn register(table: &mut DispatchTable, ctx: Arc<D3d8Context>) {
 
                     let st = c.state.lock().unwrap();
                     let prim = d3d_primitive_to_xbox(prim_type);
-                    let vs_wgsl = default_vs_wgsl(&st);
-                    let fs_wgsl = default_fs_wgsl(&st);
-                    let rs_key = build_render_state_key(&st, PrimitiveTopology::TriangleList);
+                    let mut rs_key = build_render_state_key(&st, PrimitiveTopology::TriangleList);
                     let mut bridge = c.bridge.lock().unwrap();
                     let mut gpu = c.gpu.lock().unwrap();
-                    bridge.submit_3d_batch(
-                        &mut *gpu,
-                        prim,
-                        &vbytes,
-                        layout_for_stride(stride),
-                        None,
-                        vertex_count,
-                        &[],
-                        &[],
-                        &vs_wgsl,
-                        &fs_wgsl,
-                        &rs_key,
-                    );
+                    // Retail Burnout 3 uses pre-transformed 2D vertices (`stride == 24`:
+                    // pos.xyz, rhw, ARGB diffuse at +16, pad at +20) via `DrawVerticesUP`.
+                    if stride == 24
+                        && (st.active_vertex_shader == 0x08
+                            || (st.active_vertex_shader & 0x0E) == 0x04)
+                    {
+                        let verts: Vec<Im2dVertex> = vbytes
+                            .chunks_exact(24)
+                            .map(|v| {
+                                let x = f32::from_le_bytes([v[0], v[1], v[2], v[3]]);
+                                let y = f32::from_le_bytes([v[4], v[5], v[6], v[7]]);
+                                let z = f32::from_le_bytes([v[8], v[9], v[10], v[11]]);
+                                let rhw = f32::from_le_bytes([v[12], v[13], v[14], v[15]]);
+                                let color = u32::from_le_bytes([v[16], v[17], v[18], v[19]]);
+                                Im2dVertex {
+                                    x,
+                                    y,
+                                    z: z.clamp(0.0, 1.0),
+                                    rhw,
+                                    color,
+                                    u: 0.0,
+                                    v: 0.0,
+                                }
+                            })
+                            .collect();
+                        rs_key.cull = CullMode::None;
+                        rs_key.depth_test = false;
+                        rs_key.depth_write = false;
+                        bridge.submit_im2d(&mut *gpu, prim, &verts, None, None, &rs_key);
+                    } else {
+                        let vs_wgsl = default_vs_wgsl(&st);
+                        let fs_wgsl = default_fs_wgsl(&st);
+                        bridge.submit_3d_batch(
+                            &mut *gpu,
+                            prim,
+                            &vbytes,
+                            layout_for_stride(stride),
+                            None,
+                            vertex_count,
+                            &[],
+                            &[],
+                            &vs_wgsl,
+                            &fs_wgsl,
+                            &rs_key,
+                        );
+                    }
                 }
 
                 return_with_abi(cpu, mem, Abi::Stdcall { stack_bytes: 16 }, S_OK)?;

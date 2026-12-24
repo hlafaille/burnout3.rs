@@ -79,6 +79,7 @@ pub struct Sdl3GpuDevice {
     viewport: [f32; 6],
     scissor: (i32, i32, u32, u32),
     swapchain_claimed: bool,
+    swapchain_format: SdlTextureFormat,
     frame_count: u64,
 }
 
@@ -97,19 +98,24 @@ impl Sdl3GpuDevice {
         let requested_formats = ShaderFormat::SPIRV | ShaderFormat::MSL;
         let device = Device::new(video, requested_formats, false).ok();
 
-        let (device, default_sampler, shader_cap, swapchain_claimed) = match device {
+        let (device, default_sampler, shader_cap, swapchain_claimed, swapchain_format) = match device {
             Some(dev) => {
                 let supported = dev.get_shader_formats();
                 let cap = select_shader_format_cap(supported);
                 match dev.with_window(window) {
                     Ok(claimed) => {
                         let sampler = claimed.create_sampler(SamplerCreateInfo::new()).ok();
-                        (Some(claimed), sampler, cap, true)
+                        let sw_fmt = claimed.get_swapchain_texture_format(window);
+                        eprintln!("sdl3-gpu: hardware active (cap={cap:?}, swapchain_fmt={sw_fmt:?})");
+                        (Some(claimed), sampler, cap, true, sw_fmt)
                     }
-                    Err(_) => (None, None, cap, false),
+                    Err(e) => {
+                        eprintln!("sdl3-gpu: with_window failed: {e}");
+                        (None, None, cap, false, SdlTextureFormat::B8g8r8a8Unorm)
+                    }
                 }
             }
-            None => (None, None, ShaderFormatCap::SpirV, false),
+            None => (None, None, ShaderFormatCap::SpirV, false, SdlTextureFormat::B8g8r8a8Unorm),
         };
 
         let (w, h) = window.size_in_pixels();
@@ -133,6 +139,7 @@ impl Sdl3GpuDevice {
             viewport: [0.0, 0.0, w as f32, h as f32, 0.0, 1.0],
             scissor: (0, 0, w, h),
             swapchain_claimed,
+            swapchain_format,
             frame_count: 0,
         }
     }
@@ -323,10 +330,16 @@ impl GpuDevice for Sdl3GpuDevice {
         let id = self.alloc_id();
         let entry = default_entry_point(stage);
         let reflection = NagaShaderCompiler::reflect_wgsl(wgsl_source).unwrap_or_default();
-        let artifact = self
+        let artifact = match self
             .compiler
             .compile_wgsl(wgsl_source, stage, entry, self.shader_cap)
-            .ok();
+        {
+            Ok(a) => Some(a),
+            Err(e) => {
+                eprintln!("sdl3-gpu: naga compile failed ({stage:?}): {e}");
+                None
+            }
+        };
 
         let handle = self.device.as_ref().and_then(|dev| {
             let artifact = artifact?;
@@ -337,7 +350,8 @@ impl GpuDevice for Sdl3GpuDevice {
                     entry_point,
                 } => {
                     let c_entry = CString::new(entry_point).ok()?;
-                    dev.create_shader()
+                    match dev
+                        .create_shader()
                         .with_code(ShaderFormat::MSL, source.as_bytes(), sdl_stage)
                         .with_entrypoint(&c_entry)
                         .with_samplers(reflection.num_samplers)
@@ -345,7 +359,13 @@ impl GpuDevice for Sdl3GpuDevice {
                         .with_storage_buffers(reflection.num_storage_buffers)
                         .with_storage_textures(reflection.num_storage_textures)
                         .build()
-                        .ok()
+                    {
+                        Ok(s) => Some(s),
+                        Err(e) => {
+                            eprintln!("sdl3-gpu: create_shader MSL failed ({stage:?}): {e}");
+                            None
+                        }
+                    }
                 }
                 CompiledShaderArtifact::SpirV(words) => {
                     let mut bytes = Vec::with_capacity(words.len() * 4);
@@ -353,7 +373,8 @@ impl GpuDevice for Sdl3GpuDevice {
                         bytes.extend_from_slice(&word.to_le_bytes());
                     }
                     let c_entry = CString::new(entry).ok()?;
-                    dev.create_shader()
+                    match dev
+                        .create_shader()
                         .with_code(ShaderFormat::SPIRV, &bytes, sdl_stage)
                         .with_entrypoint(&c_entry)
                         .with_samplers(reflection.num_samplers)
@@ -361,7 +382,13 @@ impl GpuDevice for Sdl3GpuDevice {
                         .with_storage_buffers(reflection.num_storage_buffers)
                         .with_storage_textures(reflection.num_storage_textures)
                         .build()
-                        .ok()
+                    {
+                        Ok(s) => Some(s),
+                        Err(e) => {
+                            eprintln!("sdl3-gpu: create_shader SPIRV failed ({stage:?}): {e}");
+                            None
+                        }
+                    }
                 }
             }
         });
@@ -405,7 +432,7 @@ impl GpuDevice for Sdl3GpuDevice {
                 .collect();
 
             let color_targets = [sdl3::gpu::ColorTargetDescription::new()
-                .with_format(SdlTextureFormat::B8g8r8a8Unorm)
+                .with_format(self.swapchain_format)
                 .with_blend_state(
                     sdl3::gpu::ColorTargetBlendState::new()
                         .with_enable_blend(desc.blend_enabled)
@@ -418,14 +445,16 @@ impl GpuDevice for Sdl3GpuDevice {
                 .with_vertex_attributes(&attrs);
 
             let rasterizer = sdl3::gpu::RasterizerState::new().with_cull_mode(map_cull_mode(desc.cull));
+            // Keep depth test/write disabled until the render pass attaches a depth-stencil target.
             let depth_stencil = sdl3::gpu::DepthStencilState::new()
-                .with_enable_depth_test(desc.depth_test)
-                .with_enable_depth_write(desc.depth_write)
+                .with_enable_depth_test(false)
+                .with_enable_depth_write(false)
                 .with_compare_op(map_compare_op(desc.depth_op));
             let target_info = sdl3::gpu::GraphicsPipelineTargetInfo::new()
                 .with_color_target_descriptions(&color_targets);
 
-            dev.create_graphics_pipeline()
+            match dev
+                .create_graphics_pipeline()
                 .with_vertex_shader(vs_handle)
                 .with_fragment_shader(fs_handle)
                 .with_primitive_type(map_topology(desc.topology))
@@ -434,7 +463,13 @@ impl GpuDevice for Sdl3GpuDevice {
                 .with_vertex_input_state(vertex_input)
                 .with_target_info(target_info)
                 .build()
-                .ok()
+            {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    eprintln!("sdl3-gpu: create_graphics_pipeline failed: {e}");
+                    None
+                }
+            }
         });
 
         self.pipelines.insert(
