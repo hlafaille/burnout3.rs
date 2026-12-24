@@ -390,19 +390,19 @@ pub fn run_xbe_image(
     let mut result = dispatch.call(&mut ctx, &mem, xbe.entry_point_va());
     if result.is_ok() {
         // Xbox bootstrap entries (e.g. 0x001D2807) spawn WinMainCRTStartup via
-        // PsCreateSystemThreadEx and return immediately. Wait for spawned guest
-        // threads so execution continues until exit or first trap.
-        loop {
-            let pending: Vec<_> = {
-                let mut guard = kernel.spawned_threads.lock().unwrap();
-                guard.drain(..).collect()
-            };
-            if pending.is_empty() {
-                break;
+        // PsCreateSystemThreadEx and return immediately. Wait for the first
+        // spawned guest thread (WinMainCRTStartup) rather than blocking forever
+        // on long-lived background worker threads once the main thread exits/traps.
+        let main_jh = {
+            let mut guard = kernel.spawned_threads.lock().unwrap();
+            if guard.is_empty() {
+                None
+            } else {
+                Some(guard.remove(0))
             }
-            for jh in pending {
-                let _ = jh.join();
-            }
+        };
+        if let Some(jh) = main_jh {
+            let _ = jh.join();
         }
         if let Some(trap) = kernel.last_thread_trap.lock().unwrap().take() {
             result = Err(trap);

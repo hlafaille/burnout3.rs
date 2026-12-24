@@ -1213,9 +1213,10 @@ pub fn register(table: &mut DispatchTable, kernel: Arc<XboxKernelState>) {
         table.register_native_symbol(
             format!("xboxkrnl::ordinal_{ORD_OB_REFERENCE_OBJECT_BY_HANDLE}"),
             Arc::new(move |ctx, mem, _table| {
+                // Xbox signature: ObReferenceObjectByHandle(Handle, ObjectType, *Object) -> stdcall(3)
                 let handle = read_stack_arg(ctx, mem, 0)?;
                 let out_obj_ptr = read_stack_arg(ctx, mem, 2)?;
-                let status = if k.get_handle(handle).is_some() {
+                let status = if handle == 0xFFFF_FFFE || k.get_handle(handle).is_some() {
                     if out_obj_ptr != 0 {
                         mem.write_u32(out_obj_ptr, handle)?;
                     }
@@ -1223,19 +1224,19 @@ pub fn register(table: &mut DispatchTable, kernel: Arc<XboxKernelState>) {
                 } else {
                     NTSTATUS_INVALID_HANDLE
                 };
-                return_with_abi(ctx, mem, Abi::Stdcall { stack_bytes: 16 }, status)?;
+                return_with_abi(ctx, mem, Abi::Stdcall { stack_bytes: 12 }, status)?;
                 Ok(())
             }),
         );
     }
 
-    // ObfDereferenceObject (250): stdcall(1) = 4 bytes
+    // ObfDereferenceObject (250): Xbox @ObfDereferenceObject@4 fastcall (Object in ECX, 0 stack bytes)
     {
         table.register_native_symbol(
             format!("xboxkrnl::ordinal_{ORD_OBF_DEREFERENCE_OBJECT}"),
             Arc::new(move |ctx, mem, _table| {
-                let _obj = read_stack_arg(ctx, mem, 0)?;
-                return_with_abi(ctx, mem, Abi::Stdcall { stack_bytes: 4 }, NTSTATUS_SUCCESS)?;
+                let _obj = ctx.ecx;
+                return_with_abi(ctx, mem, Abi::Cdecl, NTSTATUS_SUCCESS)?;
                 Ok(())
             }),
         );

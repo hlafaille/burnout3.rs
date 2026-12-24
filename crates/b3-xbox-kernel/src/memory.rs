@@ -221,6 +221,34 @@ pub fn map_xbe_into_guest(
 
 /// Registers Xbox virtual and contiguous memory management kernel ordinals.
 pub fn register(table: &mut DispatchTable, kernel: Arc<XboxKernelState>) {
+    // MmGetPhysicalAddress (173): stdcall(1) = 4 bytes -> physical address
+    table.register_native_symbol(
+        "xboxkrnl::ordinal_173",
+        Arc::new(move |ctx, mem, _table| {
+            let va = read_stack_arg(ctx, mem, 0)?;
+            return_with_abi(ctx, mem, Abi::Stdcall { stack_bytes: 4 }, va & 0x0FFF_FFFF)?;
+            Ok(())
+        }),
+    );
+
+    // MmQueryAllocationSize (180): retail Xbox ordinal 180, stdcall(1) = 4 bytes
+    {
+        let k = Arc::clone(&kernel);
+        table.register_native_symbol(
+            "xboxkrnl::ordinal_180",
+            Arc::new(move |ctx, mem, _table| {
+                let va = read_stack_arg(ctx, mem, 0)?;
+                let sz = if va != 0 {
+                    k.allocator.lock().unwrap().query_size(va).unwrap_or(0)
+                } else {
+                    0
+                };
+                return_with_abi(ctx, mem, Abi::Stdcall { stack_bytes: 4 }, sz)?;
+                Ok(())
+            }),
+        );
+    }
+
     // MmClaimGpuInstanceMemory (168): stdcall(2) = 8 bytes
     // (SIZE_T NumberOfBytes, SIZE_T *NumberOfPaddingBytes) -> PVOID
     {

@@ -11,7 +11,23 @@ use crate::lifter::{effective_addr_expr, is_fs_override, read_mem_expr, write_me
 pub fn lower_fpu_or_sse(insn: &Instruction) -> Option<String> {
     match insn.mnemonic() {
         // --- x87 load / store ---
-        Mnemonic::Wait => Some("// wait".to_string()),
+        Mnemonic::Wait | Mnemonic::Sfence | Mnemonic::Lfence | Mnemonic::Mfence => {
+            Some("// sync".to_string())
+        }
+        Mnemonic::Ffree | Mnemonic::Ffreep => Some("// ffree".to_string()),
+        Mnemonic::Fincstp => Some("ctx.fpu.top = ctx.fpu.top.wrapping_add(1) & 7;".to_string()),
+        Mnemonic::Fdecstp => Some("ctx.fpu.top = ctx.fpu.top.wrapping_sub(1) & 7;".to_string()),
+        Mnemonic::Stmxcsr => {
+            let addr = effective_addr_expr(insn);
+            let fs = is_fs_override(insn);
+            Some(write_mem_stmt(&addr, 32, fs, "ctx.mxcsr"))
+        }
+        Mnemonic::Ldmxcsr => {
+            let addr = effective_addr_expr(insn);
+            let fs = is_fs_override(insn);
+            let val = read_mem_expr(&addr, 32, fs);
+            Some(format!("ctx.mxcsr = {val};"))
+        }
         Mnemonic::Emms => Some("// emms".to_string()),
         Mnemonic::Prefetchnta
         | Mnemonic::Prefetcht0

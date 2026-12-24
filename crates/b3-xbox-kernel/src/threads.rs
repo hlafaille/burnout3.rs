@@ -957,6 +957,50 @@ pub fn register(table: &mut DispatchTable, kernel: Arc<XboxKernelState>) {
         );
     }
 
+    // NtWaitForSingleObject (233): stdcall(3) = 12 bytes
+    // (HANDLE Handle, BOOLEAN Alertable, PLARGE_INTEGER Timeout)
+    {
+        let k = Arc::clone(&kernel);
+        table.register_native_symbol(
+            "xboxkrnl::ordinal_233",
+            Arc::new(move |ctx, mem, _table| {
+                let handle = read_stack_arg(ctx, mem, 0)?;
+                let timeout_va = read_stack_arg(ctx, mem, 2)?;
+                let timeout = read_wait_timeout(mem, timeout_va)?;
+                let status = if let Some(prim) = k.get_handle(handle) {
+                    let tid = current_tid(ctx, mem);
+                    wait_single_primitive(&prim, tid, timeout)
+                } else {
+                    NTSTATUS_INVALID_HANDLE
+                };
+                return_with_abi(ctx, mem, Abi::Stdcall { stack_bytes: 12 }, status)?;
+                Ok(())
+            }),
+        );
+    }
+
+    // NtWaitForSingleObjectEx (234): stdcall(4) = 16 bytes
+    // (HANDLE Handle, KPROCESSOR_MODE WaitMode, BOOLEAN Alertable, PLARGE_INTEGER Timeout)
+    {
+        let k = Arc::clone(&kernel);
+        table.register_native_symbol(
+            "xboxkrnl::ordinal_234",
+            Arc::new(move |ctx, mem, _table| {
+                let handle = read_stack_arg(ctx, mem, 0)?;
+                let timeout_va = read_stack_arg(ctx, mem, 3)?;
+                let timeout = read_wait_timeout(mem, timeout_va)?;
+                let status = if let Some(prim) = k.get_handle(handle) {
+                    let tid = current_tid(ctx, mem);
+                    wait_single_primitive(&prim, tid, timeout)
+                } else {
+                    NTSTATUS_INVALID_HANDLE
+                };
+                return_with_abi(ctx, mem, Abi::Stdcall { stack_bytes: 16 }, status)?;
+                Ok(())
+            }),
+        );
+    }
+
     // KeWaitForMultipleObjects (158): stdcall(8) = 32 bytes
     {
         let k = Arc::clone(&kernel);

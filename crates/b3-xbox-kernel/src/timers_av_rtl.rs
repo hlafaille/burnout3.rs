@@ -205,6 +205,94 @@ pub fn register(table: &mut DispatchTable, kernel: Arc<XboxKernelState>) {
         }),
     );
 
+    // KfRaiseIrql (160): fastcall (KIRQL in CL, 0 stack bytes) -> old KIRQL
+    table.register_native_symbol(
+        "xboxkrnl::ordinal_160",
+        Arc::new(move |ctx, mem, _table| {
+            return_with_abi(ctx, mem, Abi::Cdecl, 0)?;
+            Ok(())
+        }),
+    );
+
+    // KfLowerIrql (161): fastcall (KIRQL in CL, 0 stack bytes) -> void
+    table.register_native_symbol(
+        "xboxkrnl::ordinal_161",
+        Arc::new(move |ctx, mem, _table| {
+            return_with_abi(ctx, mem, Abi::Cdecl, 0)?;
+            Ok(())
+        }),
+    );
+
+    // KeGetCurrentIrql (103): stdcall(0) -> KIRQL
+    table.register_native_symbol(
+        "xboxkrnl::ordinal_103",
+        Arc::new(move |ctx, mem, _table| {
+            return_with_abi(ctx, mem, Abi::Stdcall { stack_bytes: 0 }, 0)?;
+            Ok(())
+        }),
+    );
+
+    // KeRaiseIrqlToDpcLevel (129): stdcall(0) -> old KIRQL
+    table.register_native_symbol(
+        "xboxkrnl::ordinal_129",
+        Arc::new(move |ctx, mem, _table| {
+            return_with_abi(ctx, mem, Abi::Stdcall { stack_bytes: 0 }, 0)?;
+            Ok(())
+        }),
+    );
+
+    // KeRaiseIrqlToSynchLevel (130): stdcall(0) -> old KIRQL
+    table.register_native_symbol(
+        "xboxkrnl::ordinal_130",
+        Arc::new(move |ctx, mem, _table| {
+            return_with_abi(ctx, mem, Abi::Stdcall { stack_bytes: 0 }, 0)?;
+            Ok(())
+        }),
+    );
+
+    // KeQueryBasePriorityThread (124): stdcall(1) = 4 bytes -> LONG
+    table.register_native_symbol(
+        "xboxkrnl::ordinal_124",
+        Arc::new(move |ctx, mem, _table| {
+            let _thread_va = read_stack_arg(ctx, mem, 0)?;
+            return_with_abi(ctx, mem, Abi::Stdcall { stack_bytes: 4 }, 0)?;
+            Ok(())
+        }),
+    );
+
+    // KeSetBasePriorityThread (143): stdcall(2) = 8 bytes -> LONG
+    table.register_native_symbol(
+        "xboxkrnl::ordinal_143",
+        Arc::new(move |ctx, mem, _table| {
+            let _thread_va = read_stack_arg(ctx, mem, 0)?;
+            let _increment = read_stack_arg(ctx, mem, 1)?;
+            return_with_abi(ctx, mem, Abi::Stdcall { stack_bytes: 8 }, 0)?;
+            Ok(())
+        }),
+    );
+
+    // KeSetDisableBoostThread (144): stdcall(2) = 8 bytes -> BOOLEAN
+    table.register_native_symbol(
+        "xboxkrnl::ordinal_144",
+        Arc::new(move |ctx, mem, _table| {
+            let _thread_va = read_stack_arg(ctx, mem, 0)?;
+            let _disable = read_stack_arg(ctx, mem, 1)?;
+            return_with_abi(ctx, mem, Abi::Stdcall { stack_bytes: 8 }, 0)?;
+            Ok(())
+        }),
+    );
+
+    // KeSetPriorityThread (148): stdcall(2) = 8 bytes -> KPRIORITY
+    table.register_native_symbol(
+        "xboxkrnl::ordinal_148",
+        Arc::new(move |ctx, mem, _table| {
+            let _thread_va = read_stack_arg(ctx, mem, 0)?;
+            let _priority = read_stack_arg(ctx, mem, 1)?;
+            return_with_abi(ctx, mem, Abi::Stdcall { stack_bytes: 8 }, 8)?;
+            Ok(())
+        }),
+    );
+
     // KeInitializeInterrupt (109): stdcall(7) = 28 bytes
     table.register_native_symbol(
         "xboxkrnl::ordinal_109",
@@ -759,6 +847,24 @@ pub fn register(table: &mut DispatchTable, kernel: Arc<XboxKernelState>) {
                     k.allocator.lock().unwrap().free(ptr);
                 }
                 return_with_abi(ctx, mem, Abi::Stdcall { stack_bytes: 4 }, 0)?;
+                Ok(())
+            }),
+        );
+    }
+
+    // ExQueryPoolBlockSize (23): stdcall(1) = 4 bytes -> ULONG
+    {
+        let k = Arc::clone(&kernel);
+        table.register_native_symbol(
+            "xboxkrnl::ordinal_23",
+            Arc::new(move |ctx, mem, _table| {
+                let ptr = read_stack_arg(ctx, mem, 0)?;
+                let sz = if ptr != 0 {
+                    k.allocator.lock().unwrap().query_size(ptr).unwrap_or(0)
+                } else {
+                    0
+                };
+                return_with_abi(ctx, mem, Abi::Stdcall { stack_bytes: 4 }, sz)?;
                 Ok(())
             }),
         );

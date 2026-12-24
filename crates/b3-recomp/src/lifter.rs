@@ -217,6 +217,12 @@ fn lower_instruction(
         Mnemonic::Stc => Lowered::one("ctx.cf = true;"),
         Mnemonic::Cmc => Lowered::one("ctx.cf = !ctx.cf;"),
         Mnemonic::Lahf => Lowered::one("ctx.set_ah(ctx.eflags_u32() as u8);"),
+        Mnemonic::Rdtsc => Lowered::one(
+            "{ static _TSC: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0); let _v = _TSC.fetch_add(1000, core::sync::atomic::Ordering::Relaxed); ctx.eax = _v as u32; ctx.edx = (_v >> 32) as u32; }",
+        ),
+        Mnemonic::Cpuid => Lowered::one(
+            "match ctx.eax { 0 => { ctx.eax = 2; ctx.ebx = 0x756E_6547; ctx.edx = 0x4965_6E69; ctx.ecx = 0x6C65_746E; } 1 => { ctx.eax = 0x0000_068A; ctx.ebx = 0; ctx.ecx = 0; ctx.edx = 0x0383_F9FF; } _ => { ctx.eax = 0; ctx.ebx = 0; ctx.ecx = 0; ctx.edx = 0; } }",
+        ),
         Mnemonic::Sahf => Lowered::one(
             "{ let _f = (ctx.eflags_u32() & 0xFFFF_FF00) | (ctx.ah() as u32); ctx.set_eflags_u32(_f); }",
         ),
