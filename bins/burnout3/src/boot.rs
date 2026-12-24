@@ -192,11 +192,17 @@ impl GpuDevice for SharedBackendGpu {
     }
 
     fn present(&mut self) {
-        self.backend
-            .lock()
-            .expect("platform backend mutex poisoned")
-            .gpu_mut()
-            .present();
+        let control = {
+            let mut backend = self
+                .backend
+                .lock()
+                .expect("platform backend mutex poisoned");
+            backend.gpu_mut().present();
+            backend.window_mut().poll_events()
+        };
+        if control == b3_platform::WindowControl::Quit {
+            std::process::exit(0);
+        }
     }
 }
 

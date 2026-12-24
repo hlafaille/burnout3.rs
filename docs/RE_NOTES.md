@@ -128,5 +128,5 @@ All addresses are guest virtual addresses from `D:\default.xbe`.
   - `+0x6C` (`0x004D4008 + 0x23C`): movie state (`2` = playing, `0x17` = ready to close, `0x18` = closed)
 
 ## Current Bringup Status
-- **Working:** Full boot past all 42 boot/track files, past all 3 intro movies (`#0`, `#1`, `#2`), live **title screen** rendering on macOS Metal via `SDL_GPU` with crisp fonts/text (`A Criterion Games Production / in association with Electronic Arts`, `© 2004 Criterion Software Limited. All rights reserved.`).
-- **In progress:** `D3DDevice_SetPalette` (`0x0034DE60`) + `D3DFMT_P8` (`0x0B`) decoding for the white logo/sprite rectangles, and `D3DDevice_MakeSpace_inner` (`0x003518E0`) pushbuffer wrap fix (previously crashed around frame 14,700).
+- **Working:** Full boot past all 42 boot/track files, past all 3 intro movies (`#0`, `#1`, `#2`), live **title screen** rendering on macOS Metal via `SDL_GPU` with crisp fonts/text (`A Criterion Games Production / in association with Electronic Arts`, `© 2004 Criterion Software Limited. All rights reserved.`), `D3DDevice_SetPalette` (`0x0034DE60`) + `D3DFMT_P8` (`0x0B`) paletted logo/sprite decoding, `D3DDevice_MakeSpace_inner` (`0x003518E0`) pushbuffer wrap fix, and responsive SDL3 window event polling (`Quit` / `CloseRequested` / keyboard).
+- **Next:** Main menu navigation & gameplay bringup.

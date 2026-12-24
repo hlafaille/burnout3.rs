@@ -62,7 +62,11 @@ impl WindowHost for Sdl3WindowHost {
         let mut control = WindowControl::Continue;
         for event in self.event_pump.poll_iter() {
             match event {
-                Event::Quit { .. } => control = WindowControl::Quit,
+                Event::Quit { .. }
+                | Event::Window {
+                    win_event: sdl3::event::WindowEvent::CloseRequested,
+                    ..
+                } => control = WindowControl::Quit,
                 Event::KeyDown {
                     keycode: Some(keycode),
                     ..
