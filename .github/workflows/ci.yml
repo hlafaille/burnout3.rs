@@ -1,0 +1,52 @@
+name: ci
+
+# Cross-platform CI for the Burnout 3 workspace: the portability gate and the
+# full headless test suite must pass identically on macOS and Linux.
+# No proprietary ISO/XBE content is required for any job here.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  portability-and-tests-macos:
+    runs-on: macos-latest
+    steps:
+      - name: Check out workspace
+        uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        run: |
+          curl -sSf https://sh.rustup.rs | sh -s -- --ci
+          source "$HOME/.cargo/env"
+          rustc --version
+      - name: Portability gate
+        run: |
+          source "$HOME/.cargo/env"
+          cargo xtask check-portability
+      - name: Headless workspace tests
+        run: |
+          source "$HOME/.cargo/env"
+          SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy cargo test --workspace
+
+  portability-and-tests-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out workspace
+        uses: actions/checkout@v4
+      - name: Install Rust toolchain + SDL3 runtime
+        run: |
+          curl -sSf https://sh.rustup.rs | sh -s -- --ci
+          source "$HOME/.cargo/env"
+          rustc --version
+          sudo apt-get update
+          sudo apt-get install -y libsdl3-0 || sudo apt-get install -y libsdl3
+      - name: Portability gate
+        run: |
+          source "$HOME/.cargo/env"
+          cargo xtask check-portability
+      - name: Headless workspace tests
+        run: |
+          source "$HOME/.cargo/env"
+          SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy cargo test --workspace

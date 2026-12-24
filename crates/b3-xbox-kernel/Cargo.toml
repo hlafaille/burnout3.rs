@@ -1,0 +1,11 @@
+[package]
+name = "b3-xbox-kernel"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+b3-runtime = { workspace = true }
+b3-xbe = { workspace = true }
+b3-xiso = { workspace = true }
+b3-platform = { workspace = true }

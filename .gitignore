@@ -1,10 +1,14 @@
-# Python
+# Python (legacy tooling remnants; kept for safety)
 .venv/
 __pycache__/
 *.pyc
 *.pyo
 *.pyd
 .Python
+
+# Rust workspace
+/target/
+/generated/
 
 # Build artifacts
 build/
@@ -20,6 +24,9 @@ extracted/
 *.iso
 *.Iso
 *.ISO
+*.xbe
+*.Xbe
+*.XBE
 
 # Editor/IDE
 .vscode/

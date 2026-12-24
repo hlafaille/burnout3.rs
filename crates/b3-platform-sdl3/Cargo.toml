@@ -1,0 +1,10 @@
+[package]
+name = "b3-platform-sdl3"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+b3-platform = { workspace = true }
+sdl3 = { workspace = true }
+naga = { workspace = true }

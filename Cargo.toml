@@ -1,0 +1,61 @@
+[workspace]
+resolver = "2"
+members = [
+    "xtask",
+    "bins/burnout3",
+    "crates/b3-runtime",
+    "crates/b3-platform",
+    "crates/b3-platform-headless",
+    "crates/b3-platform-sdl3",
+    "crates/b3-xiso",
+    "crates/b3-xbe",
+    "crates/b3-analyze",
+    "crates/b3-recomp",
+    "crates/b3-gpu-bridge",
+    "crates/b3-xbox-kernel",
+    "crates/b3-xbox-d3d8",
+    "crates/b3-xbox-dsound",
+    "crates/b3-xbox-xpp",
+    "crates/b3-xbox-xmv",
+    "crates/b3-rw-shim",
+    "crates/b3-oracle",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+# Registry pins (verified 2026-12-24 on crates.io / docs.rs).
+# NOTE: sdl3 0.24.0 exposes no "gpu" feature (verified against docs.rs/sdl3/0.24.0);
+# the crate links the system libsdl3 shared library, resolved via pkg-config.
+anyhow = "1.0.105"
+thiserror = "2.0.24"
+serde = "1.0.230"
+serde_json = "1.0.157"
+toml = "1.2.3"
+bitflags = "2.13.2"
+bytemuck = "1.25.2"
+glam = "0.34.4"
+iced-x86 = "1.22.0"
+naga = "31.0.1"
+sdl3 = { version = "0.24.0", features = ["use-pkg-config"] }
+
+# Internal workspace crates (path refs; members pull these with `name = true`).
+b3-runtime = { path = "crates/b3-runtime" }
+b3-platform = { path = "crates/b3-platform" }
+b3-platform-headless = { path = "crates/b3-platform-headless" }
+b3-platform-sdl3 = { path = "crates/b3-platform-sdl3" }
+b3-xiso = { path = "crates/b3-xiso" }
+b3-xbe = { path = "crates/b3-xbe" }
+b3-analyze = { path = "crates/b3-analyze" }
+b3-recomp = { path = "crates/b3-recomp" }
+b3-gpu-bridge = { path = "crates/b3-gpu-bridge" }
+b3-xbox-kernel = { path = "crates/b3-xbox-kernel" }
+b3-xbox-d3d8 = { path = "crates/b3-xbox-d3d8" }
+b3-xbox-dsound = { path = "crates/b3-xbox-dsound" }
+b3-xbox-xpp = { path = "crates/b3-xbox-xpp" }
+b3-xbox-xmv = { path = "crates/b3-xbox-xmv" }
+b3-rw-shim = { path = "crates/b3-rw-shim" }
+b3-oracle = { path = "crates/b3-oracle" }

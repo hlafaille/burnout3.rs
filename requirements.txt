@@ -1,4 +1,0 @@
-# Python dependencies for Burnout 3 decompilation tools
-# Install: python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
-
-capstone>=4.0.0  # Disassembly framework (x86, arm, m68k, etc.)

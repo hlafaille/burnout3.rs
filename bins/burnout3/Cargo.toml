@@ -1,0 +1,15 @@
+[package]
+name = "burnout3"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+b3-runtime = { workspace = true }
+b3-xiso = { workspace = true }
+b3-xbe = { workspace = true }
+b3-xbox-kernel = { workspace = true }
+b3-platform-headless = { workspace = true }
+b3-platform-sdl3 = { workspace = true }
+b3-analyze = { workspace = true }
+b3-recomp = { workspace = true }
