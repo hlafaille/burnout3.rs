@@ -38,13 +38,13 @@ pub const DSBSTATUS_LOOPING: u32 = 0x0000_0004;
 
 /// `IDirectSoundStream::GetStatus` ready flag.
 pub const DSSTREAMSTATUS_READY: u32 = 0x0000_0001;
-/// `IDirectSoundStream::GetStatus` playing flag.
-pub const DSSTREAMSTATUS_PLAYING: u32 = 0x0000_0002;
+/// `IDirectSoundStream::GetStatus` playing flag (Xbox XDK `DSSTREAMSTATUS_PLAYING`).
+pub const DSSTREAMSTATUS_PLAYING: u32 = 0x0001_0000;
 
 /// Packet completed status written to `XMEDIAPACKET::pdwStatus`.
 pub const XMEDIAPACKET_STATUS_COMPLETED: u32 = 0;
-/// Packet pending status written to `XMEDIAPACKET::pdwStatus`.
-pub const XMEDIAPACKET_STATUS_PENDING: u32 = 1;
+/// Packet pending status written to `XMEDIAPACKET::pdwStatus` (`E_PENDING` on Xbox XDK).
+pub const XMEDIAPACKET_STATUS_PENDING: u32 = 0x8000_000A;
 
 /// `WAVEFORMATEX::wFormatTag` for uncompressed PCM.
 pub const WAVE_FORMAT_PCM: u16 = 1;
@@ -132,6 +132,7 @@ pub struct StreamInfo {
     pub volume_mb: i32,
     pub headroom_mb: i32,
     pub paused: bool,
+    pub total_submitted_frames: u64,
 }
 
 /// An in-flight `XMEDIAPACKET` submitted to `IDirectSoundStream_Process`.
@@ -145,6 +146,7 @@ pub struct PendingStreamPacket {
     pub callback_va: u32,
     pub context: u32,
     pub voice_id: usize,
+    pub end_frame: u64,
 }
 
 /// Shared state for all Xbox DirectSound HLE entry points.
@@ -725,5 +727,38 @@ mod tests {
                 &[buf_va],
             )
             .unwrap();
+    }
+
+    #[test]
+    fn streaming_voice_fifo_appends_packets_and_tracks_consumed_frames() {
+        let mut mixer = AudioMixer::new();
+        let v = mixer
+            .alloc_voice(VoiceConfig {
+                sample_rate: MIXER_SAMPLE_RATE,
+                channels: 1,
+                volume_mb: 0,
+                headroom_mb: 0,
+                pan_left: 1.0,
+                pan_right: 1.0,
+                looping: false,
+                loop_start: 0,
+                loop_end: 0,
+            })
+            .unwrap();
+
+        mixer.append_voice_pcm16(v, &[10_000, 10_000, 10_000, 10_000], 1);
+        mixer.append_voice_pcm16(v, &[20_000, 20_000, 20_000, 20_000], 1);
+        mixer.play_voice(v, false);
+
+        let mut out = Vec::new();
+        mixer.mix_stereo_f32(4, &mut out);
+        assert_eq!(mixer.voice_frames_consumed(v), 4);
+        assert!((out[0] - (10_000.0 / 32_768.0)).abs() < 1e-4);
+        assert!(mixer.voice_is_playing(v));
+
+        mixer.mix_stereo_f32(4, &mut out);
+        assert_eq!(mixer.voice_frames_consumed(v), 8);
+        assert!((out[0] - (20_000.0 / 32_768.0)).abs() < 1e-4);
+        assert!(!mixer.voice_is_playing(v));
     }
 }

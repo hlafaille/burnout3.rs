@@ -53,6 +53,7 @@ All addresses are guest virtual addresses from `D:\default.xbe`.
 | `0x002F56B0` | `IDirectSoundBuffer_StopEx` | `stdcall(16)` | `(pBuf, rtTimeStampLo, rtTimeStampHi, dwFlags)`. Bound to `b3-xbox-dsound` |
 | `0x002F56D4` | `IDirectSoundBuffer_SetLoopRegion` | `stdcall(12)` | Bound to `b3-xbox-dsound` |
 | `0x002F5730` | `IDirectSoundBuffer_SetCurrentPosition` | `stdcall(8)` | Bound to `b3-xbox-dsound` |
+| `0x002F574C` | `IDirectSoundStream_SetVolume` | `stdcall(8)` | `(pStream, lVolume)`. Bound to `b3-xbox-dsound` |
 | `0x002F5756` | `IDirectSoundStream_SetMixBinVolumes` | `stdcall(8)` | `(pStream, pMixBinVolumePairs)` |
 | `0x002F575B` | `IDirectSoundStream_Pause` | `stdcall(8)` | `(pStream, dwPause)` (`1` = pause, `0` = resume). Bound to `b3-xbox-dsound` |
 | `0x002F5760` | `IDirectSoundStream_FlushEx` | `stdcall(16)` | `(pStream, rtTimeStamp, dwFlags)` |
@@ -68,10 +69,10 @@ All addresses are guest virtual addresses from `D:\default.xbe`.
 | `0x002F7194` | `IDirectSound_SetOrientation` | `stdcall(32)` | Returns `S_OK` |
 | `0x002F7237` | `IDirectSound_SetPosition` | `stdcall(20)` | Returns `S_OK` |
 | `0x002F7432` | `DirectSoundCreate` | `stdcall(12)` | Bound to `b3-xbox-dsound` |
-| `0x002F7479` | `DirectSoundCreateStream` | `stdcall(8)` | `(pStreamDesc, ppStream)` (44.1 kHz, 2ch, 16-bit PCM, callback `0x001CE260`). Previously misbound as `CreateSoundBuffer` |
+| `0x002F7479` | `DirectSoundCreateStream` | `stdcall(8)` | `(pStreamDesc, ppStream)` (44.1 kHz, 2ch, 16-bit PCM, callback `0x001CE260` / `0x00155CA0`). Previously misbound as `CreateSoundBuffer` |
 | `0x002FE3D7` | `CMcpxApu::Initialize` | `stdcall(0)` | Skips raw MCPX MMIO init, returns `S_OK` |
-| `0x00301023` | `IDirectSoundStream_GetStatus` | `stdcall(8)` | Return `2` for caller `0x001CE7C7`, `0` otherwise |
-| `0x001CEB10` | `stream_is_busy_001ceb10` | `cdecl` | Return `0` (idle) |
+| `0x00301023` | `XFileMediaObject::GetStatus` | `stdcall(8)` | Returns `2` (`XMO_STATUSF_ACCEPT_OUTPUT_DATA`) for callers `0x001CE7C7`, `0x001CEB33`, `0x00155A2E` |
+| `0x001CEB10` | `audio_stream_pump_001ceb10` | `cdecl` | Main music/movie streamer (`D:\tracks\_EATrax1.xwb` & `D:\ovid\movie.xwb`) — un-bypassed! |
 
 ### XNet / XAPI / XPP / Game Helpers
 | Guest VA | Symbol | ABI / Signature | Notes |

@@ -126,6 +126,7 @@ pub(crate) fn create_sound_stream_internal(
             volume_mb: 0,
             headroom_mb: 0,
             paused: false,
+            total_submitted_frames: 0,
         },
     );
     Ok(handle_va)
@@ -168,7 +169,12 @@ pub fn register(table: &mut DispatchTable, state: &Arc<Mutex<DSoundHleState>>) {
                     let mut retired = Vec::new();
                     let pending = std::mem::take(&mut guard.pending_packets);
                     for pkt in pending {
-                        if !guard.mixer.voice_is_playing(pkt.voice_id) {
+                        let paused = guard
+                            .streams
+                            .get(&pkt.stream_va)
+                            .is_some_and(|info| info.paused);
+                        let consumed = guard.mixer.voice_frames_consumed(pkt.voice_id);
+                        if !paused && (consumed >= pkt.end_frame || !guard.mixer.voice_is_playing(pkt.voice_id)) {
                             let stream_ctx = guard
                                 .streams
                                 .get(&pkt.stream_va)

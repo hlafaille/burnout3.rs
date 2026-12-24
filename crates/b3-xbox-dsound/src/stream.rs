@@ -10,6 +10,69 @@ use crate::{
     decode_guest_audio_bytes,
 };
 
+/// Retires any completed stream packets on the calling guest thread so their
+/// completion callbacks run safely with a valid `CpuContext` and without holding
+/// the DirectSound mutex.
+fn retire_completed_packets(
+    st: &Arc<Mutex<DSoundHleState>>,
+    ctx: &mut b3_runtime::CpuContext,
+    mem: &b3_runtime::GuestMemory,
+    dispatch: &DispatchTable,
+) -> Result<(), b3_runtime::ExecTrap> {
+    let completed = {
+        let mut guard = st.lock().unwrap();
+        let mut still_pending = Vec::with_capacity(guard.pending_packets.len());
+        let mut retired = Vec::new();
+        let pending = std::mem::take(&mut guard.pending_packets);
+        for pkt in pending {
+            let paused = guard
+                .streams
+                .get(&pkt.stream_va)
+                .is_some_and(|info| info.paused);
+            let consumed = guard.mixer.voice_frames_consumed(pkt.voice_id);
+            if !paused && consumed >= pkt.end_frame {
+                let stream_ctx = guard
+                    .streams
+                    .get(&pkt.stream_va)
+                    .map_or(0, |info| info.context);
+                let fallback_cb = guard
+                    .streams
+                    .get(&pkt.stream_va)
+                    .map_or(0, |info| info.callback_va);
+                let cb = if pkt.callback_va != 0 {
+                    pkt.callback_va
+                } else {
+                    fallback_cb
+                };
+                retired.push((pkt, stream_ctx, cb));
+            } else {
+                still_pending.push(pkt);
+            }
+        }
+        guard.pending_packets = still_pending;
+        retired
+    };
+
+    for (pkt, stream_ctx, callback_va) in completed {
+        if pkt.completed_size_va != 0 {
+            mem.write_u32(pkt.completed_size_va, pkt.max_size)?;
+        }
+        if pkt.status_va != 0 {
+            mem.write_u32(pkt.status_va, XMEDIAPACKET_STATUS_COMPLETED)?;
+        }
+        if callback_va != 0 {
+            dispatch.call_guest(
+                ctx,
+                mem,
+                Abi::Stdcall { stack_bytes: 12 },
+                callback_va,
+                &[stream_ctx, pkt.context, XMEDIAPACKET_STATUS_COMPLETED],
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// Registers all `IDirectSoundStream_*` entry points.
 pub fn register(table: &mut DispatchTable, state: &Arc<Mutex<DSoundHleState>>) {
     // ULONG IDirectSoundStream_AddRef(pStream)
@@ -46,7 +109,10 @@ pub fn register(table: &mut DispatchTable, state: &Arc<Mutex<DSoundHleState>>) {
         let st = Arc::clone(state);
         table.register_native_symbol(
             "dsound::IDirectSoundStream_Process",
-            Arc::new(move |ctx, mem, _table| {
+            Arc::new(move |ctx, mem, dispatch| {
+                // Retire any already-finished packets before appending new data.
+                retire_completed_packets(&st, ctx, mem, dispatch)?;
+
                 let stream_va = read_stack_arg(ctx, mem, 0)?;
                 let pkt_va = read_stack_arg(ctx, mem, 1)?;
                 if pkt_va == 0 {
@@ -96,15 +162,20 @@ pub fn register(table: &mut DispatchTable, state: &Arc<Mutex<DSoundHleState>>) {
                     return Ok(());
                 };
 
+                let ch = info.channels.max(1);
                 let pcm = decode_guest_audio_bytes(
                     &raw,
                     info.format_tag,
-                    info.channels,
+                    ch,
                     info.bits_per_sample,
                 );
-                guard
-                    .mixer
-                    .set_voice_pcm16(info.voice_id, pcm, info.channels.max(1));
+                let pkt_frames = (pcm.len() / ch) as u64;
+                let end_frame = {
+                    let s = guard.streams.get_mut(&stream_va).unwrap();
+                    s.total_submitted_frames = s.total_submitted_frames.saturating_add(pkt_frames);
+                    s.total_submitted_frames
+                };
+                guard.mixer.append_voice_pcm16(info.voice_id, &pcm, ch);
                 guard.mixer.set_voice_frequency(info.voice_id, info.sample_rate);
                 guard
                     .mixer
@@ -122,6 +193,7 @@ pub fn register(table: &mut DispatchTable, state: &Arc<Mutex<DSoundHleState>>) {
                     callback_va: info.callback_va,
                     context,
                     voice_id: info.voice_id,
+                    end_frame,
                 });
 
                 return_with_abi(ctx, mem, Abi::Stdcall { stack_bytes: 12 }, DS_OK)?;
@@ -139,8 +211,10 @@ pub fn register(table: &mut DispatchTable, state: &Arc<Mutex<DSoundHleState>>) {
                 let stream_va = read_stack_arg(ctx, mem, 0)?;
                 let flushed = {
                     let mut guard = st.lock().unwrap();
-                    if let Some(voice_id) = guard.streams.get(&stream_va).map(|info| info.voice_id) {
-                        guard.mixer.stop_voice(voice_id);
+                    if let Some(info) = guard.streams.get_mut(&stream_va) {
+                        let voice_id = info.voice_id;
+                        info.total_submitted_frames = 0;
+                        guard.mixer.clear_voice_pcm(voice_id);
                     }
                     let mut keep = Vec::new();
                     let mut out = Vec::new();
@@ -215,7 +289,10 @@ pub fn register(table: &mut DispatchTable, state: &Arc<Mutex<DSoundHleState>>) {
         let st = Arc::clone(state);
         table.register_native_symbol(
             "dsound::IDirectSoundStream_GetStatus",
-            Arc::new(move |ctx, mem, _table| {
+            Arc::new(move |ctx, mem, dispatch| {
+                // Retire finished packets on every poll so the game refills the ring smoothly.
+                retire_completed_packets(&st, ctx, mem, dispatch)?;
+
                 let stream_va = read_stack_arg(ctx, mem, 0)?;
                 let out_va = read_stack_arg(ctx, mem, 1)?;
                 let status = {

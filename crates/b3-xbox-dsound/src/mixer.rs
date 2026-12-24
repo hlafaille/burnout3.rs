@@ -60,6 +60,7 @@ struct Voice {
     samples: Vec<i16>,
     playing: bool,
     playhead: f64,
+    frames_consumed: u64,
 }
 
 impl Voice {
@@ -118,6 +119,7 @@ impl AudioMixer {
             samples: Vec::new(),
             playing: false,
             playhead: 0.0,
+            frames_consumed: 0,
         });
         Some(slot)
     }
@@ -135,7 +137,54 @@ impl AudioMixer {
             voice.samples = pcm_interleaved;
             voice.config.channels = channels;
             voice.playhead = 0.0;
+            voice.frames_consumed = 0;
         }
+    }
+
+    /// Appends interleaved signed 16-bit PCM data to a streaming voice FIFO,
+    /// compacting already-consumed frames to keep memory bounded.
+    pub fn append_voice_pcm16(
+        &mut self,
+        voice_id: usize,
+        pcm_interleaved: &[i16],
+        channels: usize,
+    ) {
+        if let Some(Some(voice)) = self.voices.get_mut(voice_id) {
+            let ch = channels.max(1);
+            voice.config.channels = ch;
+            let consumed = voice.playhead.floor() as usize;
+            let total_frames = voice.samples.len() / ch;
+            if consumed >= 32_768 || (!voice.playing && consumed >= total_frames) {
+                let drain_frames = consumed.min(total_frames);
+                let drain_samples = drain_frames * ch;
+                if drain_samples > 0 {
+                    voice.samples.drain(..drain_samples);
+                    voice.playhead = (voice.playhead - drain_frames as f64).max(0.0);
+                    voice.frames_consumed = voice.frames_consumed.saturating_add(drain_frames as u64);
+                }
+            }
+            voice.samples.extend_from_slice(pcm_interleaved);
+        }
+    }
+
+    /// Clears queued PCM samples on a voice and resets its frame counters.
+    pub fn clear_voice_pcm(&mut self, voice_id: usize) {
+        if let Some(Some(voice)) = self.voices.get_mut(voice_id) {
+            voice.samples.clear();
+            voice.playhead = 0.0;
+            voice.frames_consumed = 0;
+            voice.playing = false;
+        }
+    }
+
+    /// Returns total integer frames consumed on a voice since its last reset.
+    pub fn voice_frames_consumed(&self, voice_id: usize) -> u64 {
+        self.voices
+            .get(voice_id)
+            .and_then(|slot| slot.as_ref())
+            .map_or(0, |voice| {
+                voice.frames_consumed.saturating_add(voice.playhead.floor() as u64)
+            })
     }
 
     /// Decodes Xbox IMA ADPCM block data into a voice and resets its playhead.
