@@ -7,8 +7,13 @@ use b3_platform::GpuDevice;
 use b3_runtime::DispatchTable;
 use glam::Mat4;
 
+pub mod atomic_all_in_one;
 pub mod im3d;
+pub mod lights;
+pub mod native_world;
+pub mod pixelshader;
 pub mod vtxfmt;
+pub mod world_sector_all_in_one;
 
 pub use im3d::{IM3D_FRAGMENT_WGSL, IM3D_VERTEX_WGSL, map_rw_primitive_type};
 pub use vtxfmt::{
@@ -57,7 +62,6 @@ impl PipeXboxContext {
 /// Registers all implemented `rw::pipe_xbox::*` symbolic pipeline shims into `table`.
 pub fn register_all(table: &mut DispatchTable, ctx: Arc<PipeXboxContext>) {
     im3d::register(table, Arc::clone(&ctx));
-    // Wave 6 slots:
-    // - atomic_all_in_one::register(table, Arc::clone(&ctx));
-    // - world_sector_all_in_one::register(table, Arc::clone(&ctx));
+    atomic_all_in_one::register(table, Arc::clone(&ctx));
+    world_sector_all_in_one::register(table, Arc::clone(&ctx));
 }

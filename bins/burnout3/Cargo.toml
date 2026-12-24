@@ -5,11 +5,20 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+anyhow = { workspace = true }
+serde_json = { workspace = true }
 b3-runtime = { workspace = true }
+b3-platform = { workspace = true }
+b3-platform-headless = { workspace = true }
+b3-platform-sdl3 = { workspace = true }
 b3-xiso = { workspace = true }
 b3-xbe = { workspace = true }
 b3-xbox-kernel = { workspace = true }
-b3-platform-headless = { workspace = true }
-b3-platform-sdl3 = { workspace = true }
+b3-xbox-d3d8 = { workspace = true }
+b3-xbox-dsound = { workspace = true }
+b3-xbox-xpp = { workspace = true }
+b3-xbox-xmv = { workspace = true }
+b3-rw-shim = { workspace = true }
+b3-gpu-bridge = { workspace = true }
 b3-analyze = { workspace = true }
 b3-recomp = { workspace = true }

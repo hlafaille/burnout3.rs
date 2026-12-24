@@ -194,14 +194,23 @@ checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 name = "burnout3"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "b3-analyze",
+ "b3-gpu-bridge",
+ "b3-platform",
  "b3-platform-headless",
  "b3-platform-sdl3",
  "b3-recomp",
  "b3-runtime",
+ "b3-rw-shim",
  "b3-xbe",
+ "b3-xbox-d3d8",
+ "b3-xbox-dsound",
  "b3-xbox-kernel",
+ "b3-xbox-xmv",
+ "b3-xbox-xpp",
  "b3-xiso",
+ "serde_json",
 ]
 
 [[package]]
