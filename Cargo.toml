@@ -36,10 +36,10 @@ serde = "1.0.230"
 serde_json = "1.0.157"
 toml = "1.2.3"
 bitflags = "2.13.2"
-bytemuck = "1.25.2"
+bytemuck = { version = "1.25.2", features = ["derive"] }
 glam = "0.34.4"
 iced-x86 = "1.22.0"
-naga = "31.0.1"
+naga = { version = "31.0.1", features = ["wgsl-in", "msl-out", "spv-out"] }
 sdl3 = { version = "0.24.0", features = ["use-pkg-config"] }
 
 # Internal workspace crates (path refs; members pull these with `name = true`).
