@@ -221,45 +221,98 @@ pub fn map_xbe_into_guest(
 
 /// Registers Xbox virtual and contiguous memory management kernel ordinals.
 pub fn register(table: &mut DispatchTable, kernel: Arc<XboxKernelState>) {
-    // NtAllocateVirtualMemory (184): stdcall(6) = 24 bytes
-    // (ProcessHandle, *BaseAddress, ZeroBits, *RegionSize, AllocationType, Protect)
+    // MmClaimGpuInstanceMemory (168): stdcall(2) = 8 bytes
+    // (SIZE_T NumberOfBytes, SIZE_T *NumberOfPaddingBytes) -> PVOID
+    {
+        let k = Arc::clone(&kernel);
+        table.register_native_symbol(
+            "xboxkrnl::ordinal_168",
+            Arc::new(move |ctx, mem, _table| {
+                let bytes = read_stack_arg(ctx, mem, 0)?;
+                let padding_ptr = read_stack_arg(ctx, mem, 1)?;
+                let alloc_size = align_up(bytes.max(PAGE_SIZE as u32), PAGE_SIZE as u32)
+                    .unwrap_or(bytes.max(PAGE_SIZE as u32));
+                let va = k
+                    .allocator
+                    .lock()
+                    .unwrap()
+                    .alloc(alloc_size, PAGE_SIZE as u32)
+                    .unwrap_or(0);
+                if va != 0 {
+                    mem.set_permissions(va, alloc_size as usize, PagePerm::READ | PagePerm::WRITE);
+                }
+                if padding_ptr != 0 {
+                    mem.write_u32(padding_ptr, 0)?;
+                }
+                return_with_abi(ctx, mem, Abi::Stdcall { stack_bytes: 8 }, va)?;
+                Ok(())
+            }),
+        );
+    }
+
+    // NtAllocateVirtualMemory (184): Xbox stdcall(5) = 20 bytes
+    // (*BaseAddress, ZeroBits, *RegionSize, AllocationType, Protect)
     {
         let k = Arc::clone(&kernel);
         table.register_native_symbol(
             format!("xboxkrnl::ordinal_{ORD_NT_ALLOCATE_VIRTUAL_MEMORY}"),
             Arc::new(move |ctx, mem, _table| {
-                let base_ptr_va = read_stack_arg(ctx, mem, 1)?;
-                let size_ptr_va = read_stack_arg(ctx, mem, 3)?;
-                let protect = read_stack_arg(ctx, mem, 5)?;
+                let base_ptr_va = read_stack_arg(ctx, mem, 0)?;
+                let size_ptr_va = read_stack_arg(ctx, mem, 2)?;
+                let alloc_type = read_stack_arg(ctx, mem, 3)?;
+                let protect = read_stack_arg(ctx, mem, 4)?;
+
+                const MEM_COMMIT: u32 = 0x1000;
+                const MEM_RESERVE: u32 = 0x2000;
 
                 let status = if base_ptr_va == 0 || size_ptr_va == 0 {
                     NTSTATUS_INVALID_PARAMETER
                 } else {
+                    let requested_base = mem.read_u32(base_ptr_va)?;
                     let req_size = mem.read_u32(size_ptr_va)?;
                     match align_up(req_size, PAGE_SIZE as u32) {
                         Some(aligned_size) if aligned_size > 0 => {
-                            let alloc = k
-                                .allocator
-                                .lock()
-                                .unwrap()
-                                .alloc(aligned_size, PAGE_SIZE as u32);
-                            if let Some(va) = alloc {
+                            // In-place MEM_COMMIT on an already-reserved region must keep
+                            // *BaseAddress intact (RtlCreateHeap relies on this).
+                            if requested_base != 0
+                                && (alloc_type & MEM_COMMIT) != 0
+                                && (alloc_type & MEM_RESERVE) == 0
+                            {
+                                let page_base = requested_base & !(PAGE_SIZE as u32 - 1);
+                                let end = requested_base.saturating_add(aligned_size);
+                                let commit_len = end.saturating_sub(page_base) as usize;
                                 mem.set_permissions(
-                                    va,
-                                    aligned_size as usize,
+                                    page_base,
+                                    commit_len,
                                     protect_to_page_perm(protect),
                                 );
-                                mem.write_u32(base_ptr_va, va)?;
-                                mem.write_u32(size_ptr_va, aligned_size)?;
+                                mem.write_u32(base_ptr_va, page_base)?;
+                                mem.write_u32(size_ptr_va, commit_len as u32)?;
                                 NTSTATUS_SUCCESS
                             } else {
-                                NTSTATUS_NO_MEMORY
+                                let alloc = k
+                                    .allocator
+                                    .lock()
+                                    .unwrap()
+                                    .alloc(aligned_size, PAGE_SIZE as u32);
+                                if let Some(va) = alloc {
+                                    mem.set_permissions(
+                                        va,
+                                        aligned_size as usize,
+                                        protect_to_page_perm(protect),
+                                    );
+                                    mem.write_u32(base_ptr_va, va)?;
+                                    mem.write_u32(size_ptr_va, aligned_size)?;
+                                    NTSTATUS_SUCCESS
+                                } else {
+                                    NTSTATUS_NO_MEMORY
+                                }
                             }
                         }
                         _ => NTSTATUS_INVALID_PARAMETER,
                     }
                 };
-                return_with_abi(ctx, mem, Abi::Stdcall { stack_bytes: 24 }, status)?;
+                return_with_abi(ctx, mem, Abi::Stdcall { stack_bytes: 20 }, status)?;
                 Ok(())
             }),
         );
@@ -463,6 +516,9 @@ fn section_perm_for(name: &str, flags: u32) -> PagePerm {
     }
     if name == ".rdata" || name == ".xdata" {
         return PagePerm::READ;
+    }
+    if name.starts_with(".data") || name == "DOLBY" {
+        return PagePerm::READ | PagePerm::WRITE | PagePerm::EXEC;
     }
     let mut perm = PagePerm::READ;
     if (flags & SECTION_FLAG_WRITABLE) != 0 {

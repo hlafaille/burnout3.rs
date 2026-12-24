@@ -153,7 +153,10 @@ mod tests {
             mem.write_u32(0x001E_0100, 0xDEAD_BEEF),
             Err(MemFault::UnmappedWrite { .. })
         ));
-        assert_eq!(mem.get_permissions(0x001F_0000), PagePerm::READ | PagePerm::WRITE);
+        assert_eq!(
+            mem.get_permissions(0x001F_0000),
+            PagePerm::READ | PagePerm::WRITE | PagePerm::EXEC
+        );
         assert_eq!(mem.read_u32(0x001F_0000).unwrap(), 0x1234_5678);
         assert_eq!(mem.read_u32(0x001F_1500).unwrap(), 0); // zero-filled BSS tail
 
@@ -245,7 +248,7 @@ mod tests {
             .unwrap();
         assert_eq!(prot, 0x02);
 
-        // NtAllocateVirtualMemory -> returns NTSTATUS_SUCCESS and populates *BaseAddress & *RegionSize.
+        // NtAllocateVirtualMemory (Xbox 5-arg stdcall(5)) -> returns NTSTATUS_SUCCESS and populates *BaseAddress & *RegionSize.
         let scratch = 0x0080_0000;
         mem.write_u32(scratch, 0).unwrap();
         mem.write_u32(scratch + 4, 0x3000).unwrap();
@@ -253,9 +256,9 @@ mod tests {
             .call_guest(
                 &mut ctx,
                 &mem,
-                b3_runtime::Abi::Stdcall { stack_bytes: 24 },
+                b3_runtime::Abi::Stdcall { stack_bytes: 20 },
                 thunk_nt_alloc,
-                &[0xFFFF_FFFF, scratch, 0, scratch + 4, 0x3000, 0x04],
+                &[scratch, 0, scratch + 4, 0x3000, 0x04],
             )
             .unwrap();
         assert_eq!(status, NTSTATUS_SUCCESS);

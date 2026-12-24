@@ -192,14 +192,17 @@ fn init_guest_thread_tib_and_tls_with_tid(
         .expect("failed to write KPCR self pointer");
     mem.write_u32(kpcr_va.wrapping_add(0x24), kthread_va)
         .expect("failed to write KPCR KTHREAD pointer");
-    mem.write_u32(kpcr_va.wrapping_add(0x28), tls_data_va)
-        .expect("failed to write KPCR TLS pointer");
+    mem.write_u32(kpcr_va.wrapping_add(0x28), kthread_va)
+        .expect("failed to write KPCR CurrentThread (KTHREAD) pointer");
 
-    // Record minimal KTHREAD metadata used by synchronization shims.
+    // Record minimal KTHREAD metadata used by synchronization and retail TLS startup shims.
+    // Retail Xbox XDK code reads KTHREAD from fs:[0x28] and TlsData from [KTHREAD + 0x28].
     mem.write_u32(kthread_va.wrapping_add(KTHREAD_TID_OFFSET), tid)
         .expect("failed to write KTHREAD tid");
     mem.write_u32(kthread_va.wrapping_add(KTHREAD_TLS_OFFSET), tls_data_va)
         .expect("failed to write KTHREAD TLS pointer");
+    mem.write_u32(kthread_va.wrapping_add(0x28), tls_data_va)
+        .expect("failed to write KTHREAD+0x28 TlsData pointer");
 
     if tls_index_va != 0 {
         let _ = mem.write_u32(tls_index_va, 0);

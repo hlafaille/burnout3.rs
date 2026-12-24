@@ -65,6 +65,271 @@ const ORD_RTL_UNWIND: u16 = 312;
 /// Registers timer, HAL, AV/display, pool, RTL, and PHY link-state kernel
 /// ordinal handlers into `table`.
 pub fn register(table: &mut DispatchTable, kernel: Arc<XboxKernelState>) {
+    // XeLoadSection (327): stdcall(1) = 4 bytes (PXBEIMAGE_SECTION Section)
+    table.register_native_symbol(
+        "xboxkrnl::ordinal_327",
+        Arc::new(move |ctx, mem, _table| {
+            let section_va = read_stack_arg(ctx, mem, 0)?;
+            if section_va != 0 {
+                // Reference count sits at +0x18 (head/tail ref pointers at +0x18/+0x1C on XBE section headers).
+                let count = mem.read_u16(section_va.wrapping_add(0x28)).unwrap_or(0);
+                let _ = mem.write_u16(section_va.wrapping_add(0x28), count.saturating_add(1));
+            }
+            return_with_abi(ctx, mem, Abi::Stdcall { stack_bytes: 4 }, NTSTATUS_SUCCESS)?;
+            Ok(())
+        }),
+    );
+
+    // XeUnloadSection (328): stdcall(1) = 4 bytes (PXBEIMAGE_SECTION Section)
+    table.register_native_symbol(
+        "xboxkrnl::ordinal_328",
+        Arc::new(move |ctx, mem, _table| {
+            let section_va = read_stack_arg(ctx, mem, 0)?;
+            if section_va != 0 {
+                let count = mem.read_u16(section_va.wrapping_add(0x28)).unwrap_or(0);
+                let _ = mem.write_u16(section_va.wrapping_add(0x28), count.saturating_sub(1));
+            }
+            return_with_abi(ctx, mem, Abi::Stdcall { stack_bytes: 4 }, NTSTATUS_SUCCESS)?;
+            Ok(())
+        }),
+    );
+
+    // RtlEqualString (279): stdcall(3) = 12 bytes
+    // (const STRING *String1, const STRING *String2, BOOLEAN CaseInSensitive) -> BOOLEAN
+    table.register_native_symbol(
+        "xboxkrnl::ordinal_279",
+        Arc::new(move |ctx, mem, _table| {
+            let s1_va = read_stack_arg(ctx, mem, 0)?;
+            let s2_va = read_stack_arg(ctx, mem, 1)?;
+            let case_insensitive = (read_stack_arg(ctx, mem, 2)? & 0xFF) != 0;
+            let equal = if s1_va == 0 || s2_va == 0 {
+                s1_va == s2_va
+            } else {
+                let len1 = mem.read_u16(s1_va)? as usize;
+                let buf1 = mem.read_u32(s1_va.wrapping_add(4))?;
+                let len2 = mem.read_u16(s2_va)? as usize;
+                let buf2 = mem.read_u32(s2_va.wrapping_add(4))?;
+                if len1 != len2 {
+                    false
+                } else if len1 == 0 {
+                    true
+                } else if buf1 == 0 || buf2 == 0 {
+                    buf1 == buf2
+                } else {
+                    let mut b1 = vec![0u8; len1];
+                    let mut b2 = vec![0u8; len2];
+                    mem.read_bytes(buf1, &mut b1)?;
+                    mem.read_bytes(buf2, &mut b2)?;
+                    if case_insensitive {
+                        b1.iter()
+                            .zip(b2.iter())
+                            .all(|(a, b)| a.to_ascii_lowercase() == b.to_ascii_lowercase())
+                    } else {
+                        b1 == b2
+                    }
+                }
+            };
+            return_with_abi(ctx, mem, Abi::Stdcall { stack_bytes: 12 }, u32::from(equal))?;
+            Ok(())
+        }),
+    );
+
+    // KeSetTimer (149): stdcall(4) = 16 bytes
+    // (PKTIMER Timer, LARGE_INTEGER DueTime, PKDPC Dpc)
+    table.register_native_symbol(
+        "xboxkrnl::ordinal_149",
+        Arc::new(move |ctx, mem, _table| {
+            let _timer_va = read_stack_arg(ctx, mem, 0)?;
+            let _due_lo = read_stack_arg(ctx, mem, 1)?;
+            let _due_hi = read_stack_arg(ctx, mem, 2)?;
+            let _dpc_va = read_stack_arg(ctx, mem, 3)?;
+            return_with_abi(ctx, mem, Abi::Stdcall { stack_bytes: 16 }, 0)?;
+            Ok(())
+        }),
+    );
+
+    // KeSetTimerEx (150): stdcall(5) = 20 bytes
+    table.register_native_symbol(
+        "xboxkrnl::ordinal_150",
+        Arc::new(move |ctx, mem, _table| {
+            let _timer_va = read_stack_arg(ctx, mem, 0)?;
+            let _due_lo = read_stack_arg(ctx, mem, 1)?;
+            let _due_hi = read_stack_arg(ctx, mem, 2)?;
+            let _period = read_stack_arg(ctx, mem, 3)?;
+            let _dpc_va = read_stack_arg(ctx, mem, 4)?;
+            return_with_abi(ctx, mem, Abi::Stdcall { stack_bytes: 20 }, 0)?;
+            Ok(())
+        }),
+    );
+
+    // KeCancelTimer (97): stdcall(1) = 4 bytes
+    table.register_native_symbol(
+        "xboxkrnl::ordinal_97",
+        Arc::new(move |ctx, mem, _table| {
+            let _timer_va = read_stack_arg(ctx, mem, 0)?;
+            return_with_abi(ctx, mem, Abi::Stdcall { stack_bytes: 4 }, 0)?;
+            Ok(())
+        }),
+    );
+
+    // ExQueryNonVolatileSetting (24): stdcall(5) = 20 bytes
+    // (ULONG ValueIndex, PULONG Type, PVOID Value, ULONG ValueLength, PULONG ResultLength)
+    table.register_native_symbol(
+        "xboxkrnl::ordinal_24",
+        Arc::new(move |ctx, mem, _table| {
+            let value_index = read_stack_arg(ctx, mem, 0)?;
+            let type_ptr = read_stack_arg(ctx, mem, 1)?;
+            let value_ptr = read_stack_arg(ctx, mem, 2)?;
+            let value_len = read_stack_arg(ctx, mem, 3)?;
+            let result_len_ptr = read_stack_arg(ctx, mem, 4)?;
+            let val: u32 = match value_index {
+                0x0007 => 1,          // XC_LANGUAGE = English
+                0x0008 => 0x00400100, // XC_VIDEO_FLAGS = NTSC-M 480i/p 4:3
+                0x0009 => 0,          // XC_AUDIO_FLAGS = Stereo
+                0x0101 => 1,          // XC_FACTORY_AV_REGION = NTSC-M
+                0x0102 => 1,          // XC_FACTORY_GAME_REGION = North America
+                0x0103 => 0,          // XC_FACTORY_VIDEO_STANDARD = NTSC-M
+                _ => 0,
+            };
+            if type_ptr != 0 {
+                mem.write_u32(type_ptr, 4)?; // REG_DWORD
+            }
+            if value_ptr != 0 && value_len >= 4 {
+                mem.write_u32(value_ptr, val)?;
+            }
+            if result_len_ptr != 0 {
+                mem.write_u32(result_len_ptr, value_len.min(4))?;
+            }
+            return_with_abi(ctx, mem, Abi::Stdcall { stack_bytes: 20 }, NTSTATUS_SUCCESS)?;
+            Ok(())
+        }),
+    );
+
+    // KeInitializeInterrupt (109): stdcall(7) = 28 bytes
+    table.register_native_symbol(
+        "xboxkrnl::ordinal_109",
+        Arc::new(move |ctx, mem, _table| {
+            let interrupt_va = read_stack_arg(ctx, mem, 0)?;
+            let routine_va = read_stack_arg(ctx, mem, 1)?;
+            let svc_ctx = read_stack_arg(ctx, mem, 2)?;
+            let vector = read_stack_arg(ctx, mem, 3)?;
+            let irql = read_stack_arg(ctx, mem, 4)?;
+            let mode = read_stack_arg(ctx, mem, 5)?;
+            let share = read_stack_arg(ctx, mem, 6)?;
+            if interrupt_va != 0 {
+                mem.write_u32(interrupt_va, routine_va)?;
+                mem.write_u32(interrupt_va.wrapping_add(0x04), svc_ctx)?;
+                mem.write_u32(interrupt_va.wrapping_add(0x08), vector)?;
+                mem.write_u8(interrupt_va.wrapping_add(0x0C), irql as u8)?;
+                mem.write_u8(interrupt_va.wrapping_add(0x0D), mode as u8)?;
+                mem.write_u8(interrupt_va.wrapping_add(0x0E), share as u8)?;
+                mem.write_u8(interrupt_va.wrapping_add(0x0F), 0)?; // Connected = FALSE
+            }
+            return_with_abi(ctx, mem, Abi::Stdcall { stack_bytes: 28 }, 0)?;
+            Ok(())
+        }),
+    );
+
+    // KeConnectInterrupt (98): stdcall(1) = 4 bytes -> BOOLEAN
+    table.register_native_symbol(
+        "xboxkrnl::ordinal_98",
+        Arc::new(move |ctx, mem, _table| {
+            let interrupt_va = read_stack_arg(ctx, mem, 0)?;
+            if interrupt_va != 0 {
+                let _ = mem.write_u8(interrupt_va.wrapping_add(0x0F), 1);
+            }
+            return_with_abi(ctx, mem, Abi::Stdcall { stack_bytes: 4 }, 1)?;
+            Ok(())
+        }),
+    );
+
+    // KeDisconnectInterrupt (100): stdcall(1) = 4 bytes -> BOOLEAN
+    table.register_native_symbol(
+        "xboxkrnl::ordinal_100",
+        Arc::new(move |ctx, mem, _table| {
+            let interrupt_va = read_stack_arg(ctx, mem, 0)?;
+            if interrupt_va != 0 {
+                let _ = mem.write_u8(interrupt_va.wrapping_add(0x0F), 0);
+            }
+            return_with_abi(ctx, mem, Abi::Stdcall { stack_bytes: 4 }, 1)?;
+            Ok(())
+        }),
+    );
+
+    // HalEnableSystemInterrupt (43): stdcall(2) = 8 bytes
+    table.register_native_symbol(
+        "xboxkrnl::ordinal_43",
+        Arc::new(move |ctx, mem, _table| {
+            let _level = read_stack_arg(ctx, mem, 0)?;
+            let _mode = read_stack_arg(ctx, mem, 1)?;
+            return_with_abi(ctx, mem, Abi::Stdcall { stack_bytes: 8 }, 0)?;
+            Ok(())
+        }),
+    );
+
+    // HalDisableSystemInterrupt (39): stdcall(1) = 4 bytes
+    table.register_native_symbol(
+        "xboxkrnl::ordinal_39",
+        Arc::new(move |ctx, mem, _table| {
+            let _level = read_stack_arg(ctx, mem, 0)?;
+            return_with_abi(ctx, mem, Abi::Stdcall { stack_bytes: 4 }, 0)?;
+            Ok(())
+        }),
+    );
+
+    // HalGetInterruptVector (44): stdcall(2) = 8 bytes
+    // (ULONG BusInterruptLevel, PKIRQL Irql) -> ULONG Vector
+    table.register_native_symbol(
+        "xboxkrnl::ordinal_44",
+        Arc::new(move |ctx, mem, _table| {
+            let bus_irq = read_stack_arg(ctx, mem, 0)?;
+            let irql_ptr = read_stack_arg(ctx, mem, 1)?;
+            let irql = 26u8.saturating_sub(bus_irq as u8);
+            if irql_ptr != 0 {
+                mem.write_u8(irql_ptr, irql)?;
+            }
+            let vector = 0x30u32.wrapping_add(bus_irq);
+            return_with_abi(ctx, mem, Abi::Stdcall { stack_bytes: 8 }, vector)?;
+            Ok(())
+        }),
+    );
+
+    // HalRegisterShutdownNotification (47): stdcall(2) = 8 bytes
+    // (PHAL_SHUTDOWN_REGISTRATION ShutdownRegistration, BOOLEAN Register)
+    table.register_native_symbol(
+        "xboxkrnl::ordinal_47",
+        Arc::new(move |ctx, mem, _table| {
+            let _reg_ptr = read_stack_arg(ctx, mem, 0)?;
+            let _register = read_stack_arg(ctx, mem, 1)?;
+            return_with_abi(ctx, mem, Abi::Stdcall { stack_bytes: 8 }, 0)?;
+            Ok(())
+        }),
+    );
+
+    // KeInitializeDpc (107): stdcall(3) = 12 bytes
+    // (PKDPC Dpc, PKDEFERRED_ROUTINE DeferredRoutine, PVOID DeferredContext)
+    table.register_native_symbol(
+        "xboxkrnl::ordinal_107",
+        Arc::new(move |ctx, mem, _table| {
+            let dpc_va = read_stack_arg(ctx, mem, 0)?;
+            let routine_va = read_stack_arg(ctx, mem, 1)?;
+            let deferred_ctx = read_stack_arg(ctx, mem, 2)?;
+            if dpc_va != 0 {
+                mem.write_u8(dpc_va, 19)?; // DpcObject
+                mem.write_u8(dpc_va.wrapping_add(1), 0)?;
+                mem.write_u16(dpc_va.wrapping_add(2), 0)?;
+                mem.write_u32(dpc_va.wrapping_add(4), 0)?;
+                mem.write_u32(dpc_va.wrapping_add(8), 0)?;
+                mem.write_u32(dpc_va.wrapping_add(0x0C), routine_va)?;
+                mem.write_u32(dpc_va.wrapping_add(0x10), deferred_ctx)?;
+                mem.write_u32(dpc_va.wrapping_add(0x14), 0)?;
+                mem.write_u32(dpc_va.wrapping_add(0x18), 0)?;
+            }
+            return_with_abi(ctx, mem, Abi::Stdcall { stack_bytes: 12 }, 0)?;
+            Ok(())
+        }),
+    );
+
     // KeQueryPerformanceCounter (126): stdcall(0) -> LARGE_INTEGER in EDX:EAX
     {
         let k = Arc::clone(&kernel);

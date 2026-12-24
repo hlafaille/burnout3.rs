@@ -11,13 +11,25 @@ use crate::lifter::{effective_addr_expr, is_fs_override, read_mem_expr, write_me
 pub fn lower_fpu_or_sse(insn: &Instruction) -> Option<String> {
     match insn.mnemonic() {
         // --- x87 load / store ---
+        Mnemonic::Wait => Some("// wait".to_string()),
+        Mnemonic::Emms => Some("// emms".to_string()),
+        Mnemonic::Prefetchnta
+        | Mnemonic::Prefetcht0
+        | Mnemonic::Prefetcht1
+        | Mnemonic::Prefetcht2 => Some("// prefetch".to_string()),
         Mnemonic::Fld => Some(lower_fld(insn)),
         Mnemonic::Fldz => Some("ctx.fpu.push(0.0);".to_string()),
         Mnemonic::Fld1 => Some("ctx.fpu.push(1.0);".to_string()),
+        Mnemonic::Fldlg2 => Some("ctx.fpu.push(core::f64::consts::LOG10_2);".to_string()),
+        Mnemonic::Fldln2 => Some("ctx.fpu.push(core::f64::consts::LN_2);".to_string()),
+        Mnemonic::Fldl2e => Some("ctx.fpu.push(core::f64::consts::LOG2_E);".to_string()),
+        Mnemonic::Fldl2t => Some("ctx.fpu.push(core::f64::consts::LOG2_10);".to_string()),
+        Mnemonic::Fldpi => Some("ctx.fpu.push(core::f64::consts::PI);".to_string()),
         Mnemonic::Fild => Some(lower_fild(insn)),
         Mnemonic::Fst => Some(lower_fst(insn, false)),
         Mnemonic::Fstp => Some(lower_fst(insn, true)),
-        Mnemonic::Fistp => Some(lower_fistp(insn)),
+        Mnemonic::Fist => Some(lower_fist(insn, false)),
+        Mnemonic::Fistp => Some(lower_fist(insn, true)),
 
         // --- x87 arithmetic ---
         Mnemonic::Fadd => Some(lower_fpu_binop(insn, "+", false, false)),
@@ -32,6 +44,12 @@ pub fn lower_fpu_or_sse(insn: &Instruction) -> Option<String> {
         Mnemonic::Fdivp => Some(lower_fpu_binop(insn, "/", true, false)),
         Mnemonic::Fdivr => Some(lower_fpu_binop(insn, "/", false, true)),
         Mnemonic::Fdivrp => Some(lower_fpu_binop(insn, "/", true, true)),
+        Mnemonic::Fiadd => Some(lower_fpu_int_binop(insn, "+", false)),
+        Mnemonic::Fisub => Some(lower_fpu_int_binop(insn, "-", false)),
+        Mnemonic::Fisubr => Some(lower_fpu_int_binop(insn, "-", true)),
+        Mnemonic::Fimul => Some(lower_fpu_int_binop(insn, "*", false)),
+        Mnemonic::Fidiv => Some(lower_fpu_int_binop(insn, "/", false)),
+        Mnemonic::Fidivr => Some(lower_fpu_int_binop(insn, "/", true)),
 
         // --- x87 unary / transcendental ---
         Mnemonic::Fchs => Some("{ let _v = ctx.fpu.st(0); ctx.fpu.set_st(0, -_v); }".to_string()),
@@ -51,14 +69,68 @@ pub fn lower_fpu_or_sse(insn: &Instruction) -> Option<String> {
             "{ let _x = ctx.fpu.pop(); let _y = ctx.fpu.st(0); ctx.fpu.set_st(0, _y.atan2(_x)); }"
                 .to_string(),
         ),
+        Mnemonic::Fyl2x => Some(
+            "{ let _x = ctx.fpu.pop(); let _y = ctx.fpu.st(0); ctx.fpu.set_st(0, _y * _x.log2()); }"
+                .to_string(),
+        ),
+        Mnemonic::Fyl2xp1 => Some(
+            "{ let _x = ctx.fpu.pop(); let _y = ctx.fpu.st(0); ctx.fpu.set_st(0, _y * (1.0 + _x).log2()); }"
+                .to_string(),
+        ),
+        Mnemonic::F2xm1 => Some(
+            "{ let _v = ctx.fpu.st(0); ctx.fpu.set_st(0, _v.exp2() - 1.0); }".to_string(),
+        ),
+        Mnemonic::Frndint => Some(
+            "{ let _v = ctx.fpu.st(0); ctx.fpu.set_st(0, _v.round()); }".to_string(),
+        ),
+        Mnemonic::Fscale => Some(
+            "{ let _s = ctx.fpu.st(1).trunc() as i32; let _v = ctx.fpu.st(0); ctx.fpu.set_st(0, _v * 2.0_f64.powi(_s)); }"
+                .to_string(),
+        ),
+        Mnemonic::Fptan => Some(
+            "{ let _v = ctx.fpu.st(0); ctx.fpu.set_st(0, _v.tan()); ctx.fpu.push(1.0); }"
+                .to_string(),
+        ),
+        Mnemonic::Fsincos => Some(
+            "{ let _v = ctx.fpu.st(0); ctx.fpu.set_st(0, _v.sin()); ctx.fpu.push(_v.cos()); }"
+                .to_string(),
+        ),
+        Mnemonic::Fprem | Mnemonic::Fprem1 => Some(
+            "{ let _a = ctx.fpu.st(0); let _b = ctx.fpu.st(1); ctx.fpu.set_st(0, _a % _b); }"
+                .to_string(),
+        ),
+        Mnemonic::Ftst => Some(
+            "{ let _a = ctx.fpu.st(0); ctx.fpu.compare(_a, 0.0); }".to_string(),
+        ),
+        Mnemonic::Fxam => Some(
+            "{ let _a = ctx.fpu.st(0); ctx.fpu.compare(_a, 0.0); }".to_string(),
+        ),
+        Mnemonic::Fxtract => Some(
+            "{ let _v = ctx.fpu.st(0); let _e = if _v == 0.0 { 0.0 } else { _v.abs().log2().floor() }; let _m = if _v == 0.0 { 0.0 } else { _v / 2.0_f64.powf(_e) }; ctx.fpu.set_st(0, _e); ctx.fpu.push(_m); }"
+                .to_string(),
+        ),
+        Mnemonic::Fcmovb => Some(lower_fcmov(insn, "ctx.cf")),
+        Mnemonic::Fcmove => Some(lower_fcmov(insn, "ctx.zf")),
+        Mnemonic::Fcmovbe => Some(lower_fcmov(insn, "ctx.cf || ctx.zf")),
+        Mnemonic::Fcmovu => Some(lower_fcmov(insn, "ctx.pf")),
+        Mnemonic::Fcmovnb => Some(lower_fcmov(insn, "!ctx.cf")),
+        Mnemonic::Fcmovne => Some(lower_fcmov(insn, "!ctx.zf")),
+        Mnemonic::Fcmovnbe => Some(lower_fcmov(insn, "!ctx.cf && !ctx.zf")),
+        Mnemonic::Fcmovnu => Some(lower_fcmov(insn, "!ctx.pf")),
 
         // --- x87 compare / control / stack ---
-        Mnemonic::Fcom => Some(lower_fcom(insn, 0)),
-        Mnemonic::Fcomp => Some(lower_fcom(insn, 1)),
-        Mnemonic::Fcompp => Some(
+        Mnemonic::Fcom | Mnemonic::Fucom => Some(lower_fcom(insn, 0)),
+        Mnemonic::Fcomp | Mnemonic::Fucomp => Some(lower_fcom(insn, 1)),
+        Mnemonic::Fcompp | Mnemonic::Fucompp => Some(
             "{ let _a = ctx.fpu.st(0); let _b = ctx.fpu.st(1); ctx.fpu.compare(_a, _b); ctx.fpu.pop(); ctx.fpu.pop(); }"
                 .to_string(),
         ),
+        Mnemonic::Ficom => Some(lower_ficom(insn, 0)),
+        Mnemonic::Ficomp => Some(lower_ficom(insn, 1)),
+        Mnemonic::Fcomi | Mnemonic::Fucomi => Some(lower_fcomi(insn, false)),
+        Mnemonic::Fcomip | Mnemonic::Fucomip => Some(lower_fcomi(insn, true)),
+        Mnemonic::Fnclex | Mnemonic::Fclex => Some("ctx.fpu.status_word &= 0x7F00;".to_string()),
+        Mnemonic::Fninit | Mnemonic::Finit => Some("ctx.fpu = Default::default();".to_string()),
         Mnemonic::Fnstsw | Mnemonic::Fstsw => Some(lower_fnstsw(insn)),
         Mnemonic::Fldcw => {
             let addr = effective_addr_expr(insn);
@@ -88,6 +160,8 @@ pub fn lower_fpu_or_sse(insn: &Instruction) -> Option<String> {
         Mnemonic::Movss => Some(lower_movss(insn)),
         Mnemonic::Movlps => Some(lower_movlps(insn)),
         Mnemonic::Movhps => Some(lower_movhps(insn)),
+        Mnemonic::Movlhps => Some(lower_movlhps(insn)),
+        Mnemonic::Movhlps => Some(lower_movhlps(insn)),
 
         // --- SSE1 packed arithmetic ---
         Mnemonic::Addps => Some(lower_ps_binop(insn, |a, b| format!("{a} + {b}"))),
@@ -106,16 +180,29 @@ pub fn lower_fpu_or_sse(insn: &Instruction) -> Option<String> {
         Mnemonic::Subss => Some(lower_ss_binop(insn, |a, b| format!("{a} - {b}"))),
         Mnemonic::Mulss => Some(lower_ss_binop(insn, |a, b| format!("{a} * {b}"))),
         Mnemonic::Divss => Some(lower_ss_binop(insn, |a, b| format!("{a} / {b}"))),
+        Mnemonic::Maxss => Some(lower_ss_binop(insn, |a, b| {
+            format!("if {a} > {b} {{ {a} }} else {{ {b} }}")
+        })),
+        Mnemonic::Minss => Some(lower_ss_binop(insn, |a, b| {
+            format!("if {a} < {b} {{ {a} }} else {{ {b} }}")
+        })),
 
         // --- SSE1 approximations ---
         Mnemonic::Rcpps => Some(lower_ps_unary(insn, |a| format!("1.0_f32 / {a}"))),
         Mnemonic::Rsqrtps => Some(lower_ps_unary(insn, |a| format!("1.0_f32 / {a}.sqrt()"))),
+        Mnemonic::Sqrtps => Some(lower_ps_unary(insn, |a| format!("{a}.sqrt()"))),
+        Mnemonic::Rcpss => Some(lower_ss_unary(insn, |a| format!("1.0_f32 / {a}"))),
+        Mnemonic::Rsqrtss => Some(lower_ss_unary(insn, |a| format!("1.0_f32 / {a}.sqrt()"))),
+        Mnemonic::Sqrtss => Some(lower_ss_unary(insn, |a| format!("{a}.sqrt()"))),
 
         // --- SSE1 shuffle / bitwise ---
         Mnemonic::Shufps => Some(lower_shufps(insn)),
+        Mnemonic::Unpcklps => Some(lower_unpcklps(insn)),
+        Mnemonic::Unpckhps => Some(lower_unpckhps(insn)),
         Mnemonic::Xorps => Some(lower_ps_bitop(insn, "^")),
         Mnemonic::Andps => Some(lower_ps_bitop(insn, "&")),
         Mnemonic::Orps => Some(lower_ps_bitop(insn, "|")),
+        Mnemonic::Andnps => Some(lower_ps_andn(insn)),
 
         // --- SSE1 compare / convert ---
         Mnemonic::Ucomiss | Mnemonic::Comiss => Some(lower_ucomiss(insn)),
@@ -235,7 +322,7 @@ fn lower_fst(insn: &Instruction, pop: bool) -> String {
     }
 }
 
-fn lower_fistp(insn: &Instruction) -> String {
+fn lower_fist(insn: &Instruction, pop: bool) -> String {
     let addr = effective_addr_expr(insn);
     let fs = is_fs_override(insn);
     let store = match insn.memory_size() {
@@ -243,7 +330,64 @@ fn lower_fistp(insn: &Instruction) -> String {
         MemorySize::Int64 => write_mem_stmt(&addr, 64, fs, "(_v.round() as i64 as u64)"),
         _ => write_mem_stmt(&addr, 32, fs, "(_v.round() as i32 as u32)"),
     };
-    format!("{{ let _v = ctx.fpu.pop(); {store} }}")
+    if pop {
+        format!("{{ let _v = ctx.fpu.pop(); {store} }}")
+    } else {
+        format!("{{ let _v = ctx.fpu.st(0); {store} }}")
+    }
+}
+
+fn read_x87_int_mem_f64(insn: &Instruction) -> String {
+    let addr = effective_addr_expr(insn);
+    let fs = is_fs_override(insn);
+    match insn.memory_size() {
+        MemorySize::Int16 => {
+            let raw = read_mem_expr(&addr, 16, fs);
+            format!("(({raw}) as i16 as f64)")
+        }
+        MemorySize::Int64 => {
+            let raw = read_mem_expr(&addr, 64, fs);
+            format!("(({raw}) as i64 as f64)")
+        }
+        _ => {
+            let raw = read_mem_expr(&addr, 32, fs);
+            format!("(({raw}) as i32 as f64)")
+        }
+    }
+}
+
+fn lower_fpu_int_binop(insn: &Instruction, op: &str, reverse: bool) -> String {
+    let src = read_x87_int_mem_f64(insn);
+    let expr = if reverse {
+        format!("_b {op} _a")
+    } else {
+        format!("_a {op} _b")
+    };
+    format!("{{ let _a = ctx.fpu.st(0); let _b = {src}; ctx.fpu.set_st(0, {expr}); }}")
+}
+
+fn lower_ficom(insn: &Instruction, pops: usize) -> String {
+    let rhs = read_x87_int_mem_f64(insn);
+    let mut s = format!("{{ let _a = ctx.fpu.st(0); let _b = {rhs}; ctx.fpu.compare(_a, _b);");
+    for _ in 0..pops {
+        s.push_str(" ctx.fpu.pop();");
+    }
+    s.push_str(" }");
+    s
+}
+
+fn lower_fcomi(insn: &Instruction, pop: bool) -> String {
+    let rhs = if insn.op_count() >= 2 && insn.op1_kind() == OpKind::Register {
+        format!("ctx.fpu.st({})", st_index(insn.op1_register()))
+    } else if insn.op_count() >= 1 && insn.op0_kind() == OpKind::Register {
+        format!("ctx.fpu.st({})", st_index(insn.op0_register()))
+    } else {
+        "ctx.fpu.st(1)".to_string()
+    };
+    let pop_stmt = if pop { " ctx.fpu.pop();" } else { "" };
+    format!(
+        "{{ let _a = ctx.fpu.st(0); let _b = {rhs}; match _a.partial_cmp(&_b) {{ Some(core::cmp::Ordering::Greater) => {{ ctx.zf = false; ctx.pf = false; ctx.cf = false; }}, Some(core::cmp::Ordering::Less) => {{ ctx.zf = false; ctx.pf = false; ctx.cf = true; }}, Some(core::cmp::Ordering::Equal) => {{ ctx.zf = true; ctx.pf = false; ctx.cf = false; }}, None => {{ ctx.zf = true; ctx.pf = true; ctx.cf = true; }}, }} ctx.of = false; ctx.af = false; ctx.sf = false;{pop_stmt} }}"
+    )
 }
 
 fn lower_fpu_binop(insn: &Instruction, op: &str, pop: bool, reverse: bool) -> String {
@@ -400,6 +544,31 @@ fn lower_movlps(insn: &Instruction) -> String {
     }
 }
 
+fn lower_fcmov(insn: &Instruction, cond: &str) -> String {
+    let src = if insn.op_count() >= 2 && insn.op1_kind() == OpKind::Register {
+        st_index(insn.op1_register())
+    } else {
+        0
+    };
+    format!("if {cond} {{ let _v = ctx.fpu.st({src}); ctx.fpu.set_st(0, _v); }}")
+}
+
+fn lower_movlhps(insn: &Instruction) -> String {
+    let dst = xmm_index(insn.op0_register());
+    let src = xmm_index(insn.op1_register());
+    format!(
+        "{{ let _b = ctx.xmm[{src}]; ctx.xmm[{dst}][2] = _b[0]; ctx.xmm[{dst}][3] = _b[1]; }}"
+    )
+}
+
+fn lower_movhlps(insn: &Instruction) -> String {
+    let dst = xmm_index(insn.op0_register());
+    let src = xmm_index(insn.op1_register());
+    format!(
+        "{{ let _b = ctx.xmm[{src}]; ctx.xmm[{dst}][0] = _b[2]; ctx.xmm[{dst}][1] = _b[3]; }}"
+    )
+}
+
 fn lower_movhps(insn: &Instruction) -> String {
     let addr = effective_addr_expr(insn);
     let fs = is_fs_override(insn);
@@ -442,6 +611,37 @@ fn lower_ss_binop<F: Fn(&str, &str) -> String>(insn: &Instruction, f: F) -> Stri
     let expr = f("f32::from_bits(_a)", "f32::from_bits(_b)");
     format!(
         "{{ let _a = ctx.xmm[{dst}][0]; let _b = {src}; ctx.xmm[{dst}][0] = ({expr}).to_bits(); }}"
+    )
+}
+
+fn lower_ss_unary<F: Fn(&str) -> String>(insn: &Instruction, f: F) -> String {
+    let dst = xmm_index(insn.op0_register());
+    let src = read_ss_or_mem_expr(insn, 1);
+    let expr = f("f32::from_bits(_b)");
+    format!("{{ let _b = {src}; ctx.xmm[{dst}][0] = ({expr}).to_bits(); }}")
+}
+
+fn lower_unpcklps(insn: &Instruction) -> String {
+    let dst = xmm_index(insn.op0_register());
+    let src = read_xmm_or_mem_expr(insn, 1);
+    format!(
+        "{{ let _a = ctx.xmm[{dst}]; let _b = {src}; ctx.xmm[{dst}] = [_a[0], _b[0], _a[1], _b[1]]; }}"
+    )
+}
+
+fn lower_unpckhps(insn: &Instruction) -> String {
+    let dst = xmm_index(insn.op0_register());
+    let src = read_xmm_or_mem_expr(insn, 1);
+    format!(
+        "{{ let _a = ctx.xmm[{dst}]; let _b = {src}; ctx.xmm[{dst}] = [_a[2], _b[2], _a[3], _b[3]]; }}"
+    )
+}
+
+fn lower_ps_andn(insn: &Instruction) -> String {
+    let dst = xmm_index(insn.op0_register());
+    let src = read_xmm_or_mem_expr(insn, 1);
+    format!(
+        "{{ let _a = ctx.xmm[{dst}]; let _b = {src}; for _i in 0..4 {{ ctx.xmm[{dst}][_i] = (!_a[_i]) & _b[_i]; }} }}"
     )
 }
 

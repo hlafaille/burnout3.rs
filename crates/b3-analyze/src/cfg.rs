@@ -126,6 +126,13 @@ fn collect_function_seeds(xbe: &XbeImage, exec_sections: &[&XbeSection]) -> BTre
                 {
                     seeds.insert(candidate);
                 }
+            } else if insn.mnemonic() == Mnemonic::Mov && insn.op1_kind() == OpKind::Immediate32 {
+                let candidate = insn.immediate32();
+                if let Some(target_sec) = find_exec_section(candidate, exec_sections)
+                    && is_plausible_code_target(xbe, target_sec, candidate)
+                {
+                    seeds.insert(candidate);
+                }
             }
         }
 

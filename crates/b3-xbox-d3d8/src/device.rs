@@ -9,7 +9,7 @@ use crate::resources::{
 };
 use crate::{D3d8Context, D3dResourceInfo, PUSHBUFFER_RING_SIZE};
 
-const D3DDEVICE_STRUCT_SIZE: usize = 0x100;
+const D3DDEVICE_STRUCT_SIZE: usize = 0x24A0;
 const D3DCLEAR_TARGET: u32 = 0x0000_0001;
 const D3DCLEAR_ZBUFFER: u32 = 0x0000_0002;
 const D3DCLEAR_STENCIL: u32 = 0x0000_0004;
@@ -94,6 +94,8 @@ pub fn register(table: &mut DispatchTable, ctx: Arc<D3d8Context>) {
                 st.last_consumed_push_va = push_base_va;
                 st.back_buffer_va = bb_va;
                 st.depth_stencil_va = ds_va;
+                mem.write_u32(p_device_va.wrapping_add(0x1A04), bb_va)?;
+                mem.write_u32(p_device_va.wrapping_add(0x1A08), ds_va)?;
                 st.viewport = [0.0, 0.0, width as f32, height as f32, 0.0, 1.0];
 
                 if pp_device != 0 {

@@ -210,12 +210,40 @@ fn lower_instruction(
 
     match mnem {
         // --- No-op / misc ---
-        Mnemonic::Nop | Mnemonic::Fnop => Lowered::one("// nop"),
+        Mnemonic::Nop | Mnemonic::Fnop | Mnemonic::Pause => Lowered::one("// nop"),
         Mnemonic::Cld => Lowered::one("ctx.df = false;"),
         Mnemonic::Std => Lowered::one("ctx.df = true;"),
         Mnemonic::Clc => Lowered::one("ctx.cf = false;"),
         Mnemonic::Stc => Lowered::one("ctx.cf = true;"),
         Mnemonic::Cmc => Lowered::one("ctx.cf = !ctx.cf;"),
+        Mnemonic::Lahf => Lowered::one("ctx.set_ah(ctx.eflags_u32() as u8);"),
+        Mnemonic::Sahf => Lowered::one(
+            "{ let _f = (ctx.eflags_u32() & 0xFFFF_FF00) | (ctx.ah() as u32); ctx.set_eflags_u32(_f); }",
+        ),
+        Mnemonic::Bswap => {
+            let bits = operand_bits(insn, 0);
+            let src = read_op_expr(insn, 0, bits);
+            let w = write_op_stmt(insn, 0, bits, &format!("({src}).swap_bytes()"));
+            Lowered::one(w)
+        }
+        Mnemonic::Loop => {
+            let target = branch_target_va(insn);
+            Lowered::one(format!(
+                "ctx.ecx = ctx.ecx.wrapping_sub(1); if ctx.ecx != 0 {{ pc = {target:#010X}; continue; }}"
+            ))
+        }
+        Mnemonic::Loope => {
+            let target = branch_target_va(insn);
+            Lowered::one(format!(
+                "ctx.ecx = ctx.ecx.wrapping_sub(1); if ctx.ecx != 0 && ctx.zf {{ pc = {target:#010X}; continue; }}"
+            ))
+        }
+        Mnemonic::Loopne => {
+            let target = branch_target_va(insn);
+            Lowered::one(format!(
+                "ctx.ecx = ctx.ecx.wrapping_sub(1); if ctx.ecx != 0 && !ctx.zf {{ pc = {target:#010X}; continue; }}"
+            ))
+        }
         Mnemonic::Int3 => Lowered::term(format!(
             "return Err(ExecTrap::UnimplementedInstruction {{ va: {:#010X}, mnemonic: \"int3\".to_string() }});",
             insn.ip32()
@@ -271,6 +299,37 @@ fn lower_instruction(
             let wa = write_op_stmt(insn, 0, bits, "_xb");
             let wb = write_op_stmt(insn, 1, bits, "_xa");
             Lowered::one(format!("{{ let _xa = {a}; let _xb = {b}; {wa} {wb} }}"))
+        }
+        Mnemonic::Xadd => {
+            let bits = operand_bits(insn, 0);
+            let a = read_op_expr(insn, 0, bits);
+            let b = read_op_expr(insn, 1, bits);
+            let add_block = emit_add_flags(bits, "_xa", "_xb", false);
+            let wa = write_op_stmt(insn, 0, bits, "_r");
+            let wb = write_op_stmt(insn, 1, bits, "_xa");
+            Lowered::one(format!(
+                "{{ let _xa = {a}; let _xb = {b}; {add_block} {wa} {wb} }}"
+            ))
+        }
+        Mnemonic::Cmpxchg => {
+            let bits = operand_bits(insn, 0);
+            let acc = match bits {
+                8 => "ctx.al()",
+                16 => "ctx.ax()",
+                _ => "ctx.eax",
+            };
+            let dst = read_op_expr(insn, 0, bits);
+            let src = read_op_expr(insn, 1, bits);
+            let cmp_block = emit_sub_flags(bits, acc, "_d", false);
+            let w_dst = write_op_stmt(insn, 0, bits, "_s");
+            let w_acc = match bits {
+                8 => "ctx.set_al(_d);".to_string(),
+                16 => "ctx.set_ax(_d);".to_string(),
+                _ => "ctx.eax = _d;".to_string(),
+            };
+            Lowered::one(format!(
+                "{{ let _d = {dst}; let _s = {src}; {cmp_block} if ctx.zf {{ {w_dst} }} else {{ {w_acc} }} }}"
+            ))
         }
         Mnemonic::Cdq => {
             Lowered::one("ctx.edx = if (ctx.eax & 0x8000_0000) != 0 { 0xFFFF_FFFF } else { 0 };")
@@ -381,14 +440,16 @@ fn lower_jmp(
             for &t in &jt.targets {
                 lines.push(format!("    {t:#010X} => {{ pc = {t:#010X}; continue; }},"));
             }
-            lines.push("    _ => { pc = _jt; continue; },".to_string());
+            lines.push("    _ => { ctx.eip = _jt; dispatch.call(ctx, mem, _jt)?; return Ok(()); },".to_string());
             lines.push("}".to_string());
             Lowered {
                 lines,
                 terminates: true,
             }
         } else {
-            Lowered::term(format!("pc = {target}; continue;"))
+            Lowered::term(format!(
+                "let _t = {target}; ctx.eip = _t; dispatch.call(ctx, mem, _t)?; return Ok(());"
+            ))
         }
     }
 }
@@ -452,6 +513,9 @@ fn lower_string_op(insn: &Instruction) -> Option<String> {
         Mnemonic::Scasb => ("scas", 8),
         Mnemonic::Scasw => ("scas", 16),
         Mnemonic::Scasd => ("scas", 32),
+        Mnemonic::Lodsb => ("lods", 8),
+        Mnemonic::Lodsw => ("lods", 16),
+        Mnemonic::Lodsd => ("lods", 32),
         _ => return None,
     };
 
@@ -496,6 +560,15 @@ fn lower_string_op(insn: &Instruction) -> Option<String> {
             let rd_dst = read_mem_expr("ctx.edi", bits, false);
             let cmp = emit_sub_flags(bits, acc, "_b", true);
             format!("let _b = {rd_dst}; {cmp} ctx.edi = ctx.edi.wrapping_add(_step);")
+        }
+        "lods" => {
+            let rd_src = read_mem_expr("ctx.esi", bits, fs);
+            let wr_acc = match bits {
+                8 => "ctx.set_al(_v);",
+                16 => "ctx.set_ax(_v);",
+                _ => "ctx.eax = _v;",
+            };
+            format!("let _v = {rd_src}; {wr_acc} ctx.esi = ctx.esi.wrapping_add(_step);")
         }
         _ => unreachable!(),
     };
@@ -810,6 +883,8 @@ fn jcc_condition(mnem: Mnemonic) -> Option<&'static str> {
         Mnemonic::Jge => "ctx.sf == ctx.of",
         Mnemonic::Jle => "ctx.zf || (ctx.sf != ctx.of)",
         Mnemonic::Jg => "!ctx.zf && (ctx.sf == ctx.of)",
+        Mnemonic::Jecxz => "ctx.ecx == 0",
+        Mnemonic::Jcxz => "ctx.cx() == 0",
         _ => return None,
     })
 }

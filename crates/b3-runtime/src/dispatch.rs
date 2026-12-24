@@ -64,6 +64,18 @@ impl DispatchTable {
         self.by_va.insert(va, DispatchTarget::Native(f));
     }
 
+    /// Binds virtual address `va` to an already-registered native shim symbol `key`.
+    /// Returns `true` if `key` was found and bound.
+    pub fn bind_va_to_symbol(&mut self, va: u32, key: &str) -> bool {
+        if let Some(handler) = self.native_by_key.get(key) {
+            self.by_va
+                .insert(va, DispatchTarget::Native(Arc::clone(handler)));
+            true
+        } else {
+            false
+        }
+    }
+
     /// Registers an intentional stub returning `retval` using `abi` under `key`.
     pub fn register_intentional_stub(&mut self, key: impl Into<String>, abi: Abi, retval: u32) {
         let shim: Arc<NativeShimFn> = Arc::new(move |ctx, mem, _table| {

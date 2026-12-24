@@ -83,7 +83,8 @@ fn read_ansi_string(mem: &GuestMemory, ansi_str_va: u32) -> Result<String, MemFa
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// Reads guest `OBJECT_ATTRIBUTES` (`+0x04` = `RootDirectory`, `+0x08` = `ObjectName`)
+/// Reads retail Xbox 12-byte `OBJECT_ATTRIBUTES`:
+/// `{ RootDirectory: u32 (+0x00), ObjectName: u32 (+0x04), Attributes: u32 (+0x08) }`
 /// and resolves the path through `kernel.symlinks` to a VFS path (`D:\`, `T:\`, `Z:\`).
 fn read_and_resolve_object_attributes(
     mem: &GuestMemory,
@@ -93,8 +94,8 @@ fn read_and_resolve_object_attributes(
     if obj_attr_va == 0 {
         return Ok(None);
     }
-    let root_handle = mem.read_u32(obj_attr_va.wrapping_add(4))?;
-    let name_ptr = mem.read_u32(obj_attr_va.wrapping_add(8))?;
+    let root_handle = mem.read_u32(obj_attr_va)?;
+    let name_ptr = mem.read_u32(obj_attr_va.wrapping_add(4))?;
     if name_ptr == 0 {
         return Ok(None);
     }
@@ -1031,6 +1032,128 @@ pub fn register(table: &mut DispatchTable, kernel: Arc<XboxKernelState>) {
         );
     }
 
+    // NtDuplicateObject (197): Xbox stdcall(3) = 12 bytes
+    // (HANDLE SourceHandle, PHANDLE TargetHandle, ULONG Options)
+    {
+        let k = Arc::clone(&kernel);
+        table.register_native_symbol(
+            "xboxkrnl::ordinal_197",
+            Arc::new(move |ctx, mem, _table| {
+                let src_handle = read_stack_arg(ctx, mem, 0)?;
+                let target_ptr = read_stack_arg(ctx, mem, 1)?;
+                let _options = read_stack_arg(ctx, mem, 2)?;
+                let status = if target_ptr == 0 {
+                    NTSTATUS_INVALID_PARAMETER
+                } else if src_handle == 0xFFFF_FFFE {
+                    // NtCurrentThread() pseudo-handle.
+                    let h = k.insert_handle(KernelObject::Thread {
+                        tid: ctx.thread_id,
+                        exit_code: 0,
+                        done: false,
+                    });
+                    mem.write_u32(target_ptr, h)?;
+                    NTSTATUS_SUCCESS
+                } else if let Some(prim) = k.get_handle(src_handle) {
+                    let obj = prim.state.lock().unwrap().clone();
+                    let h = k.insert_handle(obj);
+                    mem.write_u32(target_ptr, h)?;
+                    NTSTATUS_SUCCESS
+                } else {
+                    NTSTATUS_INVALID_HANDLE
+                };
+                return_with_abi(ctx, mem, Abi::Stdcall { stack_bytes: 12 }, status)?;
+                Ok(())
+            }),
+        );
+    }
+
+    // NtOpenSymbolicLinkObject (203): Xbox stdcall(2) = 8 bytes
+    // (PHANDLE LinkHandle, POBJECT_ATTRIBUTES ObjectAttributes)
+    {
+        let k = Arc::clone(&kernel);
+        table.register_native_symbol(
+            "xboxkrnl::ordinal_203",
+            Arc::new(move |ctx, mem, _table| {
+                let handle_ptr = read_stack_arg(ctx, mem, 0)?;
+                let oa_va = read_stack_arg(ctx, mem, 1)?;
+                let status = if handle_ptr == 0 || oa_va == 0 {
+                    NTSTATUS_INVALID_PARAMETER
+                } else {
+                    let name_ptr = mem.read_u32(oa_va.wrapping_add(4))?;
+                    let link_name = read_ansi_string(mem, name_ptr)?;
+                    let exists = k
+                        .symlinks
+                        .lock()
+                        .unwrap()
+                        .keys()
+                        .any(|key| key.eq_ignore_ascii_case(&link_name));
+                    if exists {
+                        let h = k.insert_handle(KernelObject::File {
+                            path: link_name,
+                            cursor: 0,
+                            is_dir: false,
+                        });
+                        mem.write_u32(handle_ptr, h)?;
+                        NTSTATUS_SUCCESS
+                    } else {
+                        NTSTATUS_OBJECT_NAME_NOT_FOUND
+                    }
+                };
+                return_with_abi(ctx, mem, Abi::Stdcall { stack_bytes: 8 }, status)?;
+                Ok(())
+            }),
+        );
+    }
+
+    // NtQuerySymbolicLinkObject (215): Xbox stdcall(3) = 12 bytes
+    // (HANDLE LinkHandle, POBJECT_STRING LinkTarget, PULONG ReturnedLength)
+    {
+        let k = Arc::clone(&kernel);
+        table.register_native_symbol(
+            "xboxkrnl::ordinal_215",
+            Arc::new(move |ctx, mem, _table| {
+                let handle = read_stack_arg(ctx, mem, 0)?;
+                let target_str_va = read_stack_arg(ctx, mem, 1)?;
+                let ret_len_va = read_stack_arg(ctx, mem, 2)?;
+                let status = match k.get_handle(handle) {
+                    Some(prim) => {
+                        let link_name = match &*prim.state.lock().unwrap() {
+                            KernelObject::File { path, .. } => path.clone(),
+                            _ => String::new(),
+                        };
+                        let resolved = k
+                            .symlinks
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .find(|(key, _)| key.eq_ignore_ascii_case(&link_name))
+                            .map(|(_, val)| val.clone());
+                        match resolved {
+                            Some(target) if target_str_va != 0 => {
+                                let max_len = mem.read_u16(target_str_va.wrapping_add(2))? as usize;
+                                let buf_va = mem.read_u32(target_str_va.wrapping_add(4))?;
+                                let bytes = target.as_bytes();
+                                let copy_len = bytes.len().min(max_len);
+                                if buf_va != 0 && copy_len > 0 {
+                                    mem.write_bytes(buf_va, &bytes[..copy_len])?;
+                                }
+                                mem.write_u16(target_str_va, copy_len as u16)?;
+                                if ret_len_va != 0 {
+                                    mem.write_u32(ret_len_va, bytes.len() as u32)?;
+                                }
+                                NTSTATUS_SUCCESS
+                            }
+                            _ => NTSTATUS_OBJECT_NAME_NOT_FOUND,
+                        }
+                    }
+                    None => NTSTATUS_INVALID_HANDLE,
+                };
+                return_with_abi(ctx, mem, Abi::Stdcall { stack_bytes: 12 }, status)?;
+                Ok(())
+            }),
+        );
+    }
+
     // IoCreateSymbolicLink (67): stdcall(2) = 8 bytes
     // (SymbolicLinkName, DeviceName)
     {
@@ -1153,9 +1276,10 @@ mod tests {
     }
 
     fn write_object_attributes(mem: &GuestMemory, oa_va: u32, root_handle: u32, name_va: u32) {
-        mem.write_u32(oa_va, 12).unwrap();
-        mem.write_u32(oa_va + 4, root_handle).unwrap();
-        mem.write_u32(oa_va + 8, name_va).unwrap();
+        // Retail Xbox 12-byte OBJECT_ATTRIBUTES: { RootDirectory, ObjectName, Attributes }.
+        mem.write_u32(oa_va, root_handle).unwrap();
+        mem.write_u32(oa_va + 4, name_va).unwrap();
+        mem.write_u32(oa_va + 8, 0).unwrap();
     }
 
     fn alloc_ord(table: &mut DispatchTable, ord: u16) -> u32 {
