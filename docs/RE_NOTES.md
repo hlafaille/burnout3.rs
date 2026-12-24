@@ -68,7 +68,12 @@ All addresses are guest virtual addresses from `D:\default.xbe`.
 | `0x00339739` | `WSAStartup` | `stdcall(8)` | Writes version + `0x0202`, returns `0` |
 | `0x0033BB1C` | `xnet::sub_0033bb1c` | `stdcall(4)` | Returns `0` |
 | `0x0033E4DF` | `CXn_DoWork` | `thiscall(0)` | Returns `0` |
+| `0x00363C24` | `XInputOpen` | `stdcall(16)` | `(DeviceType, dwPort, dwSlot, pPollingParams)`. Bound to `b3-xbox-xpp` |
+| `0x00363C7A` | `XInputClose` | `stdcall(4)` | `(hDevice)` |
+| `0x00363C86` | `XInputGetState` | `stdcall(8)` | `(hDevice, pState)`. Bound to `b3-xbox-xpp` |
+| `0x00363CF9` | `XInputSetState` | `stdcall(8)` | `(hDevice, pFeedback)`. Bound to `b3-xbox-xpp` |
 | `0x00363D8A` | `XInitDevices` | `stdcall(8)` | Returns `0` (SDL_Gamepad replaces XPP USB) |
+| `0x00363DB1` | `XGetDeviceChanges` | `stdcall(12)` | `(DeviceType, pdwInsertions, pdwRemovals)`. Bound to `b3-xbox-xpp` |
 
 ## Key Guest Globals & Struct Layouts
 

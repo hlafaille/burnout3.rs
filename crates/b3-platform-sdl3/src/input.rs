@@ -112,6 +112,19 @@ pub fn map_keys_to_xbox_gamepad(keys: &KeySnapshot) -> GamepadState {
         state.analog_buttons[XBOX_ANALOG_LEFT_TRIGGER] = 255;
     }
 
+    if keys.up {
+        state.buttons |= XBOX_BTN_DPAD_UP;
+    }
+    if keys.down {
+        state.buttons |= XBOX_BTN_DPAD_DOWN;
+    }
+    if keys.left {
+        state.buttons |= XBOX_BTN_DPAD_LEFT;
+    }
+    if keys.right {
+        state.buttons |= XBOX_BTN_DPAD_RIGHT;
+    }
+
     if keys.space {
         // Xbox face buttons are pressure-sensitive analog entries; A lives at index 0.
         state.analog_buttons[XBOX_ANALOG_A] = 255;
