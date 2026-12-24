@@ -62,6 +62,90 @@ const ORD_RTL_NT_STATUS_TO_DOS_ERROR: u16 = 301;
 const ORD_RTL_UNICODE_STRING_TO_ANSI_STRING: u16 = 308;
 const ORD_RTL_UNWIND: u16 = 312;
 
+/// Minimal pure-Rust FIPS 180-4 SHA-1 implementation for Xbox `XcSHA*` savegame signing.
+#[derive(Clone)]
+struct Sha1State {
+    h: [u32; 5],
+    buf: Vec<u8>,
+    total_len: u64,
+}
+
+impl Sha1State {
+    fn new() -> Self {
+        Self {
+            h: [0x6745_2301, 0xEFCD_AB89, 0x98BA_DCFE, 0x1032_5476, 0xC3D2_E1F0],
+            buf: Vec::with_capacity(64),
+            total_len: 0,
+        }
+    }
+
+    fn compress(h: &mut [u32; 5], block: &[u8]) {
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                block[i * 4],
+                block[i * 4 + 1],
+                block[i * 4 + 2],
+                block[i * 4 + 3],
+            ]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e) = (h[0], h[1], h[2], h[3], h[4]);
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDCu32),
+                _ => (b ^ c ^ d, 0xCA62_C1D6u32),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+    }
+
+    fn update(&mut self, data: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(data.len() as u64);
+        self.buf.extend_from_slice(data);
+        while self.buf.len() >= 64 {
+            let block: Vec<u8> = self.buf.drain(..64).collect();
+            Self::compress(&mut self.h, &block);
+        }
+    }
+
+    fn finalize(mut self) -> [u8; 20] {
+        let bit_len = self.total_len.wrapping_mul(8);
+        self.buf.push(0x80);
+        while self.buf.len() % 64 != 56 {
+            self.buf.push(0);
+        }
+        self.buf.extend_from_slice(&bit_len.to_be_bytes());
+        for chunk in self.buf.chunks_exact(64) {
+            Self::compress(&mut self.h, chunk);
+        }
+        let mut out = [0u8; 20];
+        for (i, word) in self.h.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+}
+
 /// Registers timer, HAL, AV/display, pool, RTL, and PHY link-state kernel
 /// ordinal handlers into `table`.
 pub fn register(table: &mut DispatchTable, kernel: Arc<XboxKernelState>) {
@@ -93,6 +177,72 @@ pub fn register(table: &mut DispatchTable, kernel: Arc<XboxKernelState>) {
             Ok(())
         }),
     );
+
+    // XcSHAInit (335): stdcall(1) = 4 bytes (PUCHAR pbSHAContext)
+    // XcSHAUpdate (336): stdcall(3) = 12 bytes (PUCHAR pbSHAContext, PUCHAR pbInput, ULONG dwInputLength)
+    // XcSHAFinal (337): stdcall(2) = 8 bytes (PUCHAR pbSHAContext, PUCHAR pbDigest)
+    // Real FIPS 180-4 SHA-1 state stored in a host map keyed by `pbSHAContext`.
+    let sha_states: Arc<std::sync::Mutex<std::collections::HashMap<u32, Sha1State>>> =
+        Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    {
+        let states = Arc::clone(&sha_states);
+        table.register_native_symbol(
+            "xboxkrnl::ordinal_335",
+            Arc::new(move |ctx, mem, _table| {
+                let ctx_va = read_stack_arg(ctx, mem, 0)?;
+                if ctx_va != 0 {
+                    states.lock().unwrap().insert(ctx_va, Sha1State::new());
+                }
+                return_with_abi(ctx, mem, Abi::Stdcall { stack_bytes: 4 }, 0)?;
+                Ok(())
+            }),
+        );
+    }
+    {
+        let states = Arc::clone(&sha_states);
+        table.register_native_symbol(
+            "xboxkrnl::ordinal_336",
+            Arc::new(move |ctx, mem, _table| {
+                let ctx_va = read_stack_arg(ctx, mem, 0)?;
+                let input_va = read_stack_arg(ctx, mem, 1)?;
+                let input_len = read_stack_arg(ctx, mem, 2)? as usize;
+                if ctx_va != 0 && input_va != 0 && input_len > 0 {
+                    let mut buf = vec![0u8; input_len];
+                    if mem.read_bytes(input_va, &mut buf).is_ok() {
+                        states
+                            .lock()
+                            .unwrap()
+                            .entry(ctx_va)
+                            .or_insert_with(Sha1State::new)
+                            .update(&buf);
+                    }
+                }
+                return_with_abi(ctx, mem, Abi::Stdcall { stack_bytes: 12 }, 0)?;
+                Ok(())
+            }),
+        );
+    }
+    {
+        let states = Arc::clone(&sha_states);
+        table.register_native_symbol(
+            "xboxkrnl::ordinal_337",
+            Arc::new(move |ctx, mem, _table| {
+                let ctx_va = read_stack_arg(ctx, mem, 0)?;
+                let digest_va = read_stack_arg(ctx, mem, 1)?;
+                let digest = states
+                    .lock()
+                    .unwrap()
+                    .remove(&ctx_va)
+                    .unwrap_or_else(Sha1State::new)
+                    .finalize();
+                if digest_va != 0 {
+                    let _ = mem.write_bytes(digest_va, &digest);
+                }
+                return_with_abi(ctx, mem, Abi::Stdcall { stack_bytes: 8 }, 0)?;
+                Ok(())
+            }),
+        );
+    }
 
     // RtlEqualString (279): stdcall(3) = 12 bytes
     // (const STRING *String1, const STRING *String2, BOOLEAN CaseInSensitive) -> BOOLEAN
