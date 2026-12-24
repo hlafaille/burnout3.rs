@@ -197,6 +197,15 @@ impl DSoundHleState {
         self.next_handle_va = self.next_handle_va.wrapping_add(0x100);
         handle
     }
+
+    /// Mixes `frames` stereo `f32` samples at 48 kHz and returns the buffer plus the sink handle
+    /// so the caller can push outside the mutex lock.
+    pub fn mix_frames(&mut self, frames: usize) -> (Vec<f32>, Arc<dyn AudioSink>) {
+        let mut buf = Vec::with_capacity(frames * 2);
+        self.mixer.mix_stereo_f32(frames, &mut buf);
+        self.sample_clock = self.sample_clock.wrapping_add(frames as u64);
+        (buf, Arc::clone(&self.sink))
+    }
 }
 
 /// Registers all 48 Xbox DirectSound HLE entry points into `table`.

@@ -364,7 +364,7 @@ pub fn run_xbe_image(
     b3_xbox_xpp::register_all(&mut dispatch, input);
     b3_xbox_xmv::register_stage1_stubs(&mut dispatch);
     b3_xbox_d3d8::register_all(&mut dispatch, d3d8_ctx);
-    let _dsound_state = b3_xbox_dsound::register_all(&mut dispatch, audio);
+    let dsound_state = b3_xbox_dsound::register_all(&mut dispatch, audio);
     b3_rw_shim::driver_xbox::register_core(&mut dispatch, rw_driver_state);
     b3_rw_shim::pipe_xbox::register_all(&mut dispatch, pipe_ctx);
 
@@ -415,6 +415,8 @@ pub fn run_xbe_image(
                     if control == b3_platform::WindowControl::Quit {
                         std::process::exit(0);
                     }
+                    let (mix_buf, sink) = dsound_state.lock().unwrap().mix_frames(768);
+                    sink.push_stereo_f32(&mix_buf);
                     std::thread::sleep(std::time::Duration::from_millis(16));
                 }
                 let _ = jh.join();

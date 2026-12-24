@@ -46,13 +46,18 @@ All addresses are guest virtual addresses from `D:\default.xbe`.
 | Guest VA | Symbol | ABI / Signature | Notes |
 | --- | --- | --- | --- |
 | `0x002F422D` | `DirectSoundUseFullHRTF` | `stdcall(0)` | Returns `S_OK` |
+| `0x002F5756` | `IDirectSoundStream_SetMixBinVolumes` | `stdcall(8)` | `(pStream, pMixBinVolumePairs)` |
+| `0x002F575B` | `IDirectSoundStream_Pause` | `stdcall(8)` | `(pStream, dwPause)` (`1` = pause, `0` = resume) |
+| `0x002F5760` | `IDirectSoundStream_FlushEx` | `stdcall(16)` | `(pStream, rtTimeStamp, dwFlags)` |
+| `0x002F6110` | `IDirectSoundStream_SetMixBins` | `stdcall(8)` | `(pStream, pMixBins)`. Bound to `b3-xbox-dsound` |
+| `0x002F6770` | `IDirectSoundStream_SetFormat` | `stdcall(8)` | `(pStream, pWaveFormatEx)` |
 | `0x002F6C30` | `IDirectSound_CommitDeferredSettings` | `stdcall(4)` | Returns `S_OK` |
 | `0x002F7128` | `IDirectSound_CreateSoundBuffer` | `stdcall` | Bound to `b3-xbox-dsound` |
 | `0x002F7170` | `IDirectSound_SetDistanceFactor` | `stdcall(12)` | Returns `S_OK` |
 | `0x002F7194` | `IDirectSound_SetOrientation` | `stdcall(32)` | Returns `S_OK` |
 | `0x002F7237` | `IDirectSound_SetPosition` | `stdcall(20)` | Returns `S_OK` |
 | `0x002F7432` | `DirectSoundCreate` | `stdcall(12)` | Bound to `b3-xbox-dsound` |
-| `0x002F7479` | `DirectSoundCreateBuffer` | `stdcall` | Bound to `b3-xbox-dsound` |
+| `0x002F7479` | `DirectSoundCreateStream` | `stdcall(8)` | `(pStreamDesc, ppStream)` (44.1 kHz, 2ch, 16-bit PCM, callback `0x001CE260`). Previously misbound as `CreateSoundBuffer` |
 | `0x002FE3D7` | `CMcpxApu::Initialize` | `stdcall(0)` | Skips raw MCPX MMIO init, returns `S_OK` |
 | `0x00301023` | `IDirectSoundStream_GetStatus` | `stdcall(8)` | Return `2` for caller `0x001CE7C7`, `0` otherwise |
 | `0x001CEB10` | `stream_is_busy_001ceb10` | `cdecl` | Return `0` (idle) |
