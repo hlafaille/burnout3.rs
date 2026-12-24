@@ -3,7 +3,11 @@
 use std::sync::Arc;
 
 use b3_gpu_bridge::encoder::Im2dVertex;
-use b3_platform::gpu::{CullMode, PrimitiveTopology, VertexAttribute, VertexFormat, VertexLayout};
+use b3_gpu_bridge::texture::XboxTexFormat;
+use b3_platform::gpu::{
+    BlendFactor, CullMode, PrimitiveTopology, TextureId, VertexAttribute, VertexFormat,
+    VertexLayout,
+};
 use b3_runtime::{Abi, DispatchTable, GuestMemory, read_stack_arg, return_with_abi};
 
 use crate::D3d8Context;
@@ -29,6 +33,46 @@ fn layout_for_stride(stride: u32) -> VertexLayout {
             },
         }],
     }
+}
+
+fn resolve_guest_d3d_texture(
+    mem: &GuestMemory,
+    tex_va: u32,
+) -> Option<(u32, u32, u32, XboxTexFormat, usize)> {
+    if tex_va == 0 {
+        return None;
+    }
+    let common = mem.read_u32(tex_va).ok()?;
+    if (common & 0x000C_0000) == 0 {
+        return None;
+    }
+    let data_va = mem.read_u32(tex_va.wrapping_add(4)).ok()?;
+    let fmt_dw = mem.read_u32(tex_va.wrapping_add(12)).ok()?;
+    if data_va == 0 || fmt_dw == 0 {
+        return None;
+    }
+    let color_fmt = (fmt_dw >> 8) & 0xFF;
+    let w_shift = (fmt_dw >> 20) & 0xF;
+    let h_shift = (fmt_dw >> 24) & 0xF;
+    let width = 1u32 << w_shift;
+    let height = 1u32 << h_shift;
+    if width < 2 || height < 2 || width > 2048 || height > 2048 {
+        return None;
+    }
+    let (xfmt, byte_len) = match color_fmt {
+        0x0C => (XboxTexFormat::Dxt1, ((width / 4).max(1) * (height / 4).max(1) * 8) as usize),
+        0x0E => (XboxTexFormat::Dxt3, ((width / 4).max(1) * (height / 4).max(1) * 16) as usize),
+        0x0F => (XboxTexFormat::Dxt5, ((width / 4).max(1) * (height / 4).max(1) * 16) as usize),
+        0x06 => (XboxTexFormat::A8R8G8B8, (width * height * 4) as usize),
+        0x07 => (XboxTexFormat::X8R8G8B8, (width * height * 4) as usize),
+        0x05 => (XboxTexFormat::R5G6B5, (width * height * 2) as usize),
+        0x02 => (XboxTexFormat::A1R5G5B5, (width * height * 2) as usize),
+        0x04 => (XboxTexFormat::A4R4G4B4, (width * height * 2) as usize),
+        0x12 => (XboxTexFormat::LinearA8R8G8B8, (width * height * 4) as usize),
+        0x24 => (XboxTexFormat::Yuy2, (width * height * 2) as usize),
+        _ => return None,
+    };
+    Some((data_va, width, height, xfmt, byte_len))
 }
 
 fn read_u16_indices(
@@ -214,34 +258,82 @@ pub fn register(table: &mut DispatchTable, ctx: Arc<D3d8Context>) {
                     let mut bridge = c.bridge.lock().unwrap();
                     let mut gpu = c.gpu.lock().unwrap();
                     // Retail Burnout 3 uses pre-transformed 2D vertices (`stride == 24`:
-                    // pos.xyz, rhw, ARGB diffuse at +16, pad at +20) via `DrawVerticesUP`.
+                    // pos.xy, u/z, v/rhw, ARGB diffuse at +16, pad at +20) via `DrawVerticesUP`.
                     if stride == 24
                         && (st.active_vertex_shader == 0x08
                             || (st.active_vertex_shader & 0x0E) == 0x04)
                     {
+                        let tex_va = if st.bound_textures[0] != 0 {
+                            st.bound_textures[0]
+                        } else {
+                            mem.read_u32(0x004A_1B78).unwrap_or(0)
+                        };
+                        let mut bound_tex: Option<TextureId> = None;
+                        let mut tex_wh = (1.0f32, 1.0f32);
+                        if let Some((data_va, tw, th, xfmt, byte_len)) =
+                            resolve_guest_d3d_texture(mem, tex_va)
+                        {
+                            let mut raw = vec![0u8; byte_len];
+                            if mem.read_bytes(data_va, &mut raw).is_ok() {
+                                if let Ok(tid) = bridge.upload_or_get_guest_texture(
+                                    &mut *gpu,
+                                    data_va,
+                                    tw,
+                                    th,
+                                    xfmt,
+                                    &raw,
+                                    None,
+                                ) {
+                                    bound_tex = Some(tid);
+                                    tex_wh = (tw as f32, th as f32);
+                                }
+                            }
+                        }
+
+                        let has_tex = bound_tex.is_some();
                         let verts: Vec<Im2dVertex> = vbytes
                             .chunks_exact(24)
                             .map(|v| {
                                 let x = f32::from_le_bytes([v[0], v[1], v[2], v[3]]);
                                 let y = f32::from_le_bytes([v[4], v[5], v[6], v[7]]);
-                                let z = f32::from_le_bytes([v[8], v[9], v[10], v[11]]);
-                                let rhw = f32::from_le_bytes([v[12], v[13], v[14], v[15]]);
+                                let u_raw = f32::from_le_bytes([v[8], v[9], v[10], v[11]]);
+                                let v_raw = f32::from_le_bytes([v[12], v[13], v[14], v[15]]);
                                 let color = u32::from_le_bytes([v[16], v[17], v[18], v[19]]);
+                                let (u, v_coord) = if has_tex {
+                                    let un = if u_raw.abs() > 1.5 {
+                                        u_raw / tex_wh.0
+                                    } else {
+                                        u_raw
+                                    };
+                                    let vn = if v_raw.abs() > 1.5 {
+                                        v_raw / tex_wh.1
+                                    } else {
+                                        v_raw
+                                    };
+                                    (un, vn)
+                                } else {
+                                    (0.0, 0.0)
+                                };
                                 Im2dVertex {
                                     x,
                                     y,
-                                    z: z.clamp(0.0, 1.0),
-                                    rhw,
+                                    z: 0.0,
+                                    rhw: 1.0,
                                     color,
-                                    u: 0.0,
-                                    v: 0.0,
+                                    u,
+                                    v: v_coord,
                                 }
                             })
                             .collect();
                         rs_key.cull = CullMode::None;
                         rs_key.depth_test = false;
                         rs_key.depth_write = false;
-                        bridge.submit_im2d(&mut *gpu, prim, &verts, None, None, &rs_key);
+                        if has_tex {
+                            rs_key.blend_enabled = true;
+                            rs_key.src_blend = BlendFactor::SrcAlpha;
+                            rs_key.dst_blend = BlendFactor::OneMinusSrcAlpha;
+                        }
+                        bridge.submit_im2d(&mut *gpu, prim, &verts, None, bound_tex, &rs_key);
                     } else {
                         let vs_wgsl = default_vs_wgsl(&st);
                         let fs_wgsl = default_fs_wgsl(&st);
