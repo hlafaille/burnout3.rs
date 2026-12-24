@@ -406,6 +406,10 @@ pub fn run_xbe_image(
             if cfg.headless {
                 let _ = jh.join();
             } else {
+                let audio_anchor = std::time::Instant::now();
+                let mut frames_pushed: u64 = 0;
+                const PREBUFFER_FRAMES: u64 = 2_400; // 50 ms cushion at 48 kHz
+                const MAX_CHUNK_FRAMES: u64 = 4_800; // 100 ms cap after stalls
                 while !jh.is_finished() {
                     let control = backend
                         .lock()
@@ -415,9 +419,15 @@ pub fn run_xbe_image(
                     if control == b3_platform::WindowControl::Quit {
                         std::process::exit(0);
                     }
-                    let (mix_buf, sink) = dsound_state.lock().unwrap().mix_frames(768);
-                    sink.push_stereo_f32(&mix_buf);
-                    std::thread::sleep(std::time::Duration::from_millis(16));
+                    let target_frames =
+                        (audio_anchor.elapsed().as_secs_f64() * 48_000.0) as u64 + PREBUFFER_FRAMES;
+                    if target_frames > frames_pushed {
+                        let to_mix = (target_frames - frames_pushed).min(MAX_CHUNK_FRAMES) as usize;
+                        let (mix_buf, sink) = dsound_state.lock().unwrap().mix_frames(to_mix);
+                        sink.push_stereo_f32(&mix_buf);
+                        frames_pushed = target_frames;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(8));
                 }
                 let _ = jh.join();
             }
