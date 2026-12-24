@@ -68,6 +68,9 @@ All addresses are guest virtual addresses from `D:\default.xbe`.
 | `0x00339739` | `WSAStartup` | `stdcall(8)` | Writes version + `0x0202`, returns `0` |
 | `0x0033BB1C` | `xnet::sub_0033bb1c` | `stdcall(4)` | Returns `0` |
 | `0x0033E4DF` | `CXn_DoWork` | `thiscall(0)` | Returns `0` |
+| `0x001CFF88` | `XLaunchNewImage_entry` | `stdcall(8)` | Checks `0x003BFDE0` hook table, then calls `0x001D3970` / `0x0031B0EF` |
+| `0x001CFFCA` | `XSetLaunchData` | `stdcall` | Allocates `LaunchDataPage` (`0x0036B834`) |
+| `0x001D00AB` | `XLaunchNewImageA` | `stdcall` | Calls `HalReturnToFirmware(2)` (`0x0036B838`). Note: reads `KPCR+0x20 -> +0x250` before rebooting |
 | `0x00363C24` | `XInputOpen` | `stdcall(16)` | `(DeviceType, dwPort, dwSlot, pPollingParams)`. Bound to `b3-xbox-xpp` |
 | `0x00363C7A` | `XInputClose` | `stdcall(4)` | `(hDevice)` |
 | `0x00363C86` | `XInputGetState` | `stdcall(8)` | `(hDevice, pState)`. Bound to `b3-xbox-xpp` |
@@ -133,5 +136,5 @@ All addresses are guest virtual addresses from `D:\default.xbe`.
   - `+0x6C` (`0x004D4008 + 0x23C`): movie state (`2` = playing, `0x17` = ready to close, `0x18` = closed)
 
 ## Current Bringup Status
-- **Working:** Full boot past all 42 boot/track files, past all 3 intro movies (`#0`, `#1`, `#2`), live **title screen** rendering on macOS Metal via `SDL_GPU` with crisp fonts/text (`A Criterion Games Production / in association with Electronic Arts`, `© 2004 Criterion Software Limited. All rights reserved.`), `D3DDevice_SetPalette` (`0x0034DE60`) + `D3DFMT_P8` (`0x0B`) paletted logo/sprite decoding, `D3DDevice_MakeSpace_inner` (`0x003518E0`) pushbuffer wrap fix, and responsive SDL3 window event polling (`Quit` / `CloseRequested` / keyboard).
-- **Next:** Main menu navigation & gameplay bringup.
+- **Working:** Full boot past all 42 boot/track files, past all 3 intro movies (`#0`, `#1`, `#2`), live **title screen**, **main menu with working navigation** on macOS Metal via `SDL_GPU`, crisp fonts/text, `D3DDevice_SetPalette` (`0x0034DE60`) + `D3DFMT_P8` (`0x0B`) paletted logo/sprite decoding, `D3DDevice_MakeSpace_inner` (`0x003518E0`) pushbuffer wrap fix, responsive OS main-thread SDL3 window event polling (`Quit` / `CloseRequested` / keyboard), and all 6 retail `XPP` / `XInput` bindings (`XInitDevices`, `XGetDeviceChanges`, `XInputOpen`, `XInputClose`, `XInputGetState`, `XInputSetState`).
+- **Next:** 3D gameplay bringup (loading into a race / Crash mode) and cleanly intercepting `XLaunchNewImageA` (`0x001D00AB`) if triggered from Xbox Live / Dashboard menu options.
