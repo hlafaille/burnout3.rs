@@ -99,6 +99,10 @@ pub fn register(table: &mut DispatchTable, ctx: Arc<D3d8Context>) {
                 mem.write_u32(p_device_va.wrapping_add(0x1A04), bb_va)?;
                 mem.write_u32(p_device_va.wrapping_add(0x1A08), ds_va)?;
                 mem.write_u32(p_device_va.wrapping_add(0x1A14), bb_va)?;
+                mem.write_u32(p_device_va.wrapping_add(0x1A18), bb_va)?;
+                // Populate linear surface size (+0x10) as `(height-1)<<12 | (width-1)` for XDK 5849 queries.
+                let packed_wh = ((height.saturating_sub(1) & 0xFFF) << 12) | (width.saturating_sub(1) & 0xFFF);
+                mem.write_u32(bb_va.wrapping_add(0x10), packed_wh)?;
                 st.viewport = [0.0, 0.0, width as f32, height as f32, 0.0, 1.0];
 
                 if pp_device != 0 {

@@ -229,6 +229,7 @@ pub fn lower_fpu_or_sse(insn: &Instruction) -> Option<String> {
         Mnemonic::Paddd => Some(lower_mmx_paddd(insn)),
         Mnemonic::Psrad => Some(lower_mmx_psrad(insn)),
         Mnemonic::Psraw => Some(lower_mmx_psraw(insn)),
+        Mnemonic::Psrld => Some(lower_mmx_psrld(insn)),
         Mnemonic::Psrlw => Some(lower_mmx_psrlw(insn)),
         Mnemonic::Psrlq => Some(lower_mmx_psrlq(insn)),
         Mnemonic::Psllw => Some(lower_mmx_psllw(insn)),
@@ -237,8 +238,12 @@ pub fn lower_fpu_or_sse(insn: &Instruction) -> Option<String> {
         Mnemonic::Paddw => Some(lower_mmx_paddw(insn)),
         Mnemonic::Psubb => Some(lower_mmx_psubb(insn)),
         Mnemonic::Psubd => Some(lower_mmx_psubd(insn)),
+        Mnemonic::Pmullw => Some(lower_mmx_pmullw(insn)),
+        Mnemonic::Pcmpgtb => Some(lower_mmx_pcmpgtb(insn)),
+        Mnemonic::Pcmpgtw => Some(lower_mmx_pcmpgtw(insn)),
         Mnemonic::Pcmpgtd => Some(lower_mmx_pcmpgtd(insn)),
         Mnemonic::Pcmpeqb => Some(lower_mmx_pcmpeqb(insn)),
+        Mnemonic::Pcmpeqw => Some(lower_mmx_pcmpeqw(insn)),
         Mnemonic::Pcmpeqd => Some(lower_mmx_pcmpeqd(insn)),
         Mnemonic::Pandn => Some(lower_mmx_pandn(insn)),
         Mnemonic::Movntq => Some(lower_movq(insn)),
@@ -252,10 +257,13 @@ pub fn lower_fpu_or_sse(insn: &Instruction) -> Option<String> {
         Mnemonic::Punpcklwd => Some(lower_mmx_punpcklwd(insn)),
         Mnemonic::Punpckhwd => Some(lower_mmx_punpckhwd(insn)),
         Mnemonic::Punpckldq => Some(lower_mmx_punpckldq(insn)),
+        Mnemonic::Punpckhdq => Some(lower_mmx_punpckhdq(insn)),
         Mnemonic::Packssdw => Some(lower_mmx_packssdw(insn)),
         Mnemonic::Packsswb => Some(lower_mmx_packsswb(insn)),
+        Mnemonic::Packuswb => Some(lower_mmx_packuswb(insn)),
         Mnemonic::Cvtpi2ps => Some(lower_cvtpi2ps(insn)),
         Mnemonic::Cvttps2pi => Some(lower_cvttps2pi(insn)),
+        Mnemonic::Cvtps2pi => Some(lower_cvtps2pi(insn)),
         Mnemonic::Ucomiss | Mnemonic::Comiss => Some(lower_ucomiss(insn)),
         Mnemonic::Cmpss => Some(lower_cmpss(insn)),
         Mnemonic::Cmpps => Some(lower_cmpps(insn)),
@@ -1035,6 +1043,70 @@ fn lower_cvttps2pi(insn: &Instruction) -> String {
     let src = read_xmm_or_mem_expr(insn, 1);
     format!(
         "{{ let _b = {src}; let _l = (f32::from_bits(_b[0]) as i32 as u32) as u64; let _h = (f32::from_bits(_b[1]) as i32 as u32) as u64; ctx.mm[{dst}] = _l | (_h << 32); }}"
+    )
+}
+
+fn lower_cvtps2pi(insn: &Instruction) -> String {
+    let dst = mm_index(insn.op0_register());
+    let src = read_xmm_or_mem_expr(insn, 1);
+    format!(
+        "{{ let _b = {src}; let _l = (f32::from_bits(_b[0]).round() as i32 as u32) as u64; let _h = (f32::from_bits(_b[1]).round() as i32 as u32) as u64; ctx.mm[{dst}] = _l | (_h << 32); }}"
+    )
+}
+
+fn lower_mmx_psrld(insn: &Instruction) -> String {
+    let dst = mm_index(insn.op0_register());
+    let cnt = mmx_shift_cnt(insn);
+    format!(
+        "{{ let _a = ctx.mm[{dst}]; let _c = {cnt}; if _c >= 32 {{ ctx.mm[{dst}] = 0; }} else {{ let _l = (_a as u32) >> _c; let _h = ((_a >> 32) as u32) >> _c; ctx.mm[{dst}] = (_l as u64) | ((_h as u64) << 32); }} }}"
+    )
+}
+
+fn lower_mmx_pmullw(insn: &Instruction) -> String {
+    let dst = mm_index(insn.op0_register());
+    let src = read_mm_or_mem_u64(insn, 1);
+    format!(
+        "{{ let _a = ctx.mm[{dst}]; let _b = {src}; let mut _r = 0u64; for _i in 0..4 {{ let _s = _i * 16; let _p = (((_a >> _s) as i16).wrapping_mul((_b >> _s) as i16)) as u16 as u64; _r |= _p << _s; }} ctx.mm[{dst}] = _r; }}"
+    )
+}
+
+fn lower_mmx_packuswb(insn: &Instruction) -> String {
+    let dst = mm_index(insn.op0_register());
+    let src = read_mm_or_mem_u64(insn, 1);
+    format!(
+        "{{ let _a = ctx.mm[{dst}]; let _b = {src}; let _c = |v: i16| v.clamp(0, 255) as u8 as u64; ctx.mm[{dst}] = _c(_a as i16) | (_c((_a >> 16) as i16) << 8) | (_c((_a >> 32) as i16) << 16) | (_c((_a >> 48) as i16) << 24) | (_c(_b as i16) << 32) | (_c((_b >> 16) as i16) << 40) | (_c((_b >> 32) as i16) << 48) | (_c((_b >> 48) as i16) << 56); }}"
+    )
+}
+
+fn lower_mmx_pcmpgtb(insn: &Instruction) -> String {
+    let dst = mm_index(insn.op0_register());
+    let src = read_mm_or_mem_u64(insn, 1);
+    format!(
+        "{{ let _a = ctx.mm[{dst}].to_le_bytes(); let _b = ({src}).to_le_bytes(); let mut _r = [0u8; 8]; for _i in 0..8 {{ _r[_i] = if (_a[_i] as i8) > (_b[_i] as i8) {{ 0xFF }} else {{ 0 }}; }} ctx.mm[{dst}] = u64::from_le_bytes(_r); }}"
+    )
+}
+
+fn lower_mmx_pcmpgtw(insn: &Instruction) -> String {
+    let dst = mm_index(insn.op0_register());
+    let src = read_mm_or_mem_u64(insn, 1);
+    format!(
+        "{{ let _a = ctx.mm[{dst}]; let _b = {src}; let mut _r = 0u64; for _i in 0..4 {{ let _s = _i * 16; if ((_a >> _s) as i16) > ((_b >> _s) as i16) {{ _r |= 0xFFFFu64 << _s; }} }} ctx.mm[{dst}] = _r; }}"
+    )
+}
+
+fn lower_mmx_pcmpeqw(insn: &Instruction) -> String {
+    let dst = mm_index(insn.op0_register());
+    let src = read_mm_or_mem_u64(insn, 1);
+    format!(
+        "{{ let _a = ctx.mm[{dst}]; let _b = {src}; let mut _r = 0u64; for _i in 0..4 {{ let _s = _i * 16; if ((_a >> _s) as u16) == ((_b >> _s) as u16) {{ _r |= 0xFFFFu64 << _s; }} }} ctx.mm[{dst}] = _r; }}"
+    )
+}
+
+fn lower_mmx_punpckhdq(insn: &Instruction) -> String {
+    let dst = mm_index(insn.op0_register());
+    let src = read_mm_or_mem_u64(insn, 1);
+    format!(
+        "{{ let _a = ctx.mm[{dst}]; let _b = {src}; ctx.mm[{dst}] = ((_a >> 32) & 0xFFFF_FFFF) | ((_b >> 32) << 32); }}"
     )
 }
 

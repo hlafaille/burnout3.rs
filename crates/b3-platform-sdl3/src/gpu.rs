@@ -777,6 +777,14 @@ impl GpuDevice for Sdl3GpuDevice {
             let _ = cmd.submit();
         }
 
+        // Release transient per-frame vertex/index buffers after command submission.
+        for call in &draws {
+            self.buffers.remove(&call.vertex_buffer.0);
+            if let Some(ib_id) = call.index_buffer {
+                self.buffers.remove(&ib_id.0);
+            }
+        }
+
         self.frame_count = self.frame_count.saturating_add(1);
     }
 }

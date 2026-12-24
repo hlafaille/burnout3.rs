@@ -478,6 +478,9 @@ pub fn register(table: &mut DispatchTable, kernel: Arc<XboxKernelState>) {
                     let code = match res {
                         Ok(ret) => ret,
                         Err(trap) => {
+                            eprintln!(
+                                "THREAD TRAP (start={start_routine:#010X}, ctx1={start_ctx1:#010X}): {trap}"
+                            );
                             let mut slot = k_thread.last_thread_trap.lock().unwrap();
                             if slot.is_none() {
                                 *slot = Some(trap);

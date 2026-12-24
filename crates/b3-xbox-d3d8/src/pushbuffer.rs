@@ -359,12 +359,17 @@ pub fn flush_pending_guest_pushbuffer(
 
     let mut bridge = ctx.bridge.lock().unwrap();
     let mut gpu = ctx.gpu.lock().unwrap();
-    consume_nv097_pushbuffer_words(&words, &mut st, &mut bridge, &mut *gpu).map_err(|err| {
-        ExecTrap::UnimplementedInstruction {
-            va: last_va,
-            mnemonic: err.0,
+    match consume_nv097_pushbuffer_words(&words, &mut st, &mut bridge, &mut *gpu) {
+        Ok(consumed) => Ok(consumed),
+        Err(err) => {
+            static WARNED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                eprintln!("d3d8::pushbuffer: skipping unrecognized stream at {last_va:#010X}: {}", err.0);
+            }
+            Ok(0)
         }
-    })
+    }
 }
 
 /// Registers `D3DDevice_BeginPush` and `D3DDevice_EndPush` into `table`.
