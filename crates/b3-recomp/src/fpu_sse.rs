@@ -244,8 +244,10 @@ pub fn lower_fpu_or_sse(insn: &Instruction) -> Option<String> {
         Mnemonic::Psllw => Some(lower_mmx_psllw(insn)),
         Mnemonic::Pslld => Some(lower_mmx_pslld(insn)),
         Mnemonic::Psllq => Some(lower_mmx_psllq(insn)),
+        Mnemonic::Paddb => Some(lower_mmx_paddb(insn)),
         Mnemonic::Paddw => Some(lower_mmx_paddw(insn)),
         Mnemonic::Psubb => Some(lower_mmx_psubb(insn)),
+        Mnemonic::Psubw => Some(lower_mmx_psubw(insn)),
         Mnemonic::Psubd => Some(lower_mmx_psubd(insn)),
         Mnemonic::Pmullw => Some(lower_mmx_pmullw(insn)),
         Mnemonic::Pcmpgtb => Some(lower_mmx_pcmpgtb(insn)),
@@ -880,6 +882,14 @@ fn mmx_shift_cnt(insn: &Instruction) -> String {
     }
 }
 
+fn lower_mmx_paddb(insn: &Instruction) -> String {
+    let dst = mm_index(insn.op0_register());
+    let src = read_mm_or_mem_u64(insn, 1);
+    format!(
+        "{{ let _a = ctx.mm[{dst}].to_le_bytes(); let _b = ({src}).to_le_bytes(); let mut _r = [0u8; 8]; for _i in 0..8 {{ _r[_i] = _a[_i].wrapping_add(_b[_i]); }} ctx.mm[{dst}] = u64::from_le_bytes(_r); }}"
+    )
+}
+
 fn lower_mmx_paddw(insn: &Instruction) -> String {
     let dst = mm_index(insn.op0_register());
     let src = read_mm_or_mem_u64(insn, 1);
@@ -893,6 +903,14 @@ fn lower_mmx_psubb(insn: &Instruction) -> String {
     let src = read_mm_or_mem_u64(insn, 1);
     format!(
         "{{ let _a = ctx.mm[{dst}].to_le_bytes(); let _b = ({src}).to_le_bytes(); let mut _r = [0u8; 8]; for _i in 0..8 {{ _r[_i] = _a[_i].wrapping_sub(_b[_i]); }} ctx.mm[{dst}] = u64::from_le_bytes(_r); }}"
+    )
+}
+
+fn lower_mmx_psubw(insn: &Instruction) -> String {
+    let dst = mm_index(insn.op0_register());
+    let src = read_mm_or_mem_u64(insn, 1);
+    format!(
+        "{{ let _a = ctx.mm[{dst}]; let _b = {src}; let mut _r = 0u64; for _i in 0..4 {{ let _s = _i * 16; _r |= (((_a >> _s) as u16).wrapping_sub((_b >> _s) as u16) as u64) << _s; }} ctx.mm[{dst}] = _r; }}"
     )
 }
 
