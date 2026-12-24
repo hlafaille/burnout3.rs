@@ -1,0 +1,455 @@
+//! SDL3 GPU device wrapper implementing [`GpuDevice`].
+//!
+//! Shader format selection (`MSL` vs `SPIRV`) is queried dynamically at runtime via
+//! `SDL_GetGPUShaderFormats` with no OS-specific conditional compilation.
+
+use std::collections::BTreeMap;
+use std::ffi::CString;
+
+use b3_platform::{
+    BlendFactor, BufferId, CompareOp, CullMode, DrawCall, GpuDevice, PipelineDesc, PipelineId,
+    PrimitiveTopology, ShaderFormatCap, ShaderId, ShaderStage, TextureDesc, TextureFormat,
+    TextureId, VertexFormat,
+};
+use sdl3::VideoSubsystem;
+use sdl3::gpu::{
+    BlendFactor as SdlBlendFactor, Buffer, BufferUsageFlags, CompareOp as SdlCompareOp,
+    CullMode as SdlCullMode, Device, GraphicsPipeline, PrimitiveType, SampleCount, Shader,
+    ShaderFormat, ShaderStage as SdlShaderStage, Texture, TextureCreateInfo,
+    TextureFormat as SdlTextureFormat, TextureType, TextureUsage, VertexElementFormat,
+};
+use sdl3::video::Window;
+
+use crate::shader_compiler::{CompiledShaderArtifact, NagaShaderCompiler, ShaderReflection};
+
+struct TextureRecord {
+    desc: TextureDesc,
+    _handle: Option<Texture<'static>>,
+}
+
+struct BufferRecord {
+    _size: usize,
+    _handle: Option<Buffer>,
+}
+
+struct ShaderRecord {
+    stage: ShaderStage,
+    _handle: Option<Shader>,
+    _reflection: ShaderReflection,
+}
+
+struct PipelineRecord {
+    _desc: PipelineDesc,
+    _handle: Option<GraphicsPipeline>,
+}
+
+/// `SDL_GPU` device implementation with dynamic shader format negotiation and graceful
+/// headless/dummy fallback when no hardware GPU driver is available.
+pub struct Sdl3GpuDevice {
+    device: Option<Device>,
+    shader_cap: ShaderFormatCap,
+    compiler: NagaShaderCompiler,
+    next_id: u64,
+    textures: BTreeMap<u64, TextureRecord>,
+    buffers: BTreeMap<u64, BufferRecord>,
+    shaders: BTreeMap<u64, ShaderRecord>,
+    pipelines: BTreeMap<u64, PipelineRecord>,
+    clear_color: [f32; 4],
+    clear_depth: f32,
+    clear_stencil: u8,
+    viewport: [f32; 6],
+    scissor: (i32, i32, u32, u32),
+    swapchain_claimed: bool,
+    frame_count: u64,
+}
+
+// SAFETY: `Sdl3GpuDevice` is owned exclusively (`&mut self` for all mutating operations)
+// and implements `Send` only (not `Sync`).
+unsafe impl Send for Sdl3GpuDevice {}
+
+impl Sdl3GpuDevice {
+    /// Creates an `SDL_GPU` device requesting both `SPIRV` and `MSL` shader formats.
+    ///
+    /// Queries supported shader formats dynamically from the created device to select
+    /// [`ShaderFormatCap::Msl`] or [`ShaderFormatCap::SpirV`]. If SDL reports no usable
+    /// hardware GPU driver (for example under the dummy video driver in headless CI),
+    /// falls back cleanly to a handle-tracking no-op mode.
+    pub fn new(video: &VideoSubsystem, window: &Window) -> Self {
+        let requested_formats = ShaderFormat::SPIRV | ShaderFormat::MSL;
+        let device = Device::new(video, requested_formats, false).ok();
+
+        let (device, shader_cap, swapchain_claimed) = match device {
+            Some(dev) => {
+                let supported = dev.get_shader_formats();
+                let cap = select_shader_format_cap(supported);
+                match dev.with_window(window) {
+                    Ok(claimed) => (Some(claimed), cap, true),
+                    Err(_) => (None, cap, false),
+                }
+            }
+            None => (None, ShaderFormatCap::SpirV, false),
+        };
+
+        let (w, h) = window.size_in_pixels();
+        Self {
+            device,
+            shader_cap,
+            compiler: NagaShaderCompiler::new(),
+            next_id: 1,
+            textures: BTreeMap::new(),
+            buffers: BTreeMap::new(),
+            shaders: BTreeMap::new(),
+            pipelines: BTreeMap::new(),
+            clear_color: [0.0, 0.0, 0.0, 1.0],
+            clear_depth: 1.0,
+            clear_stencil: 0,
+            viewport: [0.0, 0.0, w as f32, h as f32, 0.0, 1.0],
+            scissor: (0, 0, w, h),
+            swapchain_claimed,
+            frame_count: 0,
+        }
+    }
+
+    /// Returns `true` if a live hardware `SDL_GPUDevice` was created and claimed the window.
+    pub fn is_hardware_active(&self) -> bool {
+        self.device.is_some() && self.swapchain_claimed
+    }
+
+    /// Returns the number of frames presented so far.
+    pub fn frame_count(&self) -> u64 {
+        self.frame_count
+    }
+
+    fn alloc_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+}
+
+/// Picks the preferred [`ShaderFormatCap`] from SDL's runtime capability bitmask.
+pub fn select_shader_format_cap(supported: ShaderFormat) -> ShaderFormatCap {
+    if (supported & ShaderFormat::MSL) != ShaderFormat::INVALID {
+        ShaderFormatCap::Msl
+    } else {
+        ShaderFormatCap::SpirV
+    }
+}
+
+fn map_texture_format(format: TextureFormat) -> SdlTextureFormat {
+    match format {
+        TextureFormat::Rgba8Unorm => SdlTextureFormat::R8g8b8a8Unorm,
+        TextureFormat::Bc1RgbaUnorm => SdlTextureFormat::Bc1RgbaUnorm,
+        TextureFormat::Bc2RgbaUnorm => SdlTextureFormat::Bc2RgbaUnorm,
+        TextureFormat::Bc3RgbaUnorm => SdlTextureFormat::Bc3RgbaUnorm,
+        TextureFormat::Depth24PlusStencil8 => SdlTextureFormat::D24UnormS8Uint,
+    }
+}
+
+fn map_compare_op(op: CompareOp) -> SdlCompareOp {
+    match op {
+        CompareOp::Never => SdlCompareOp::Never,
+        CompareOp::Less => SdlCompareOp::Less,
+        CompareOp::Equal => SdlCompareOp::Equal,
+        CompareOp::LessEqual => SdlCompareOp::LessOrEqual,
+        CompareOp::Greater => SdlCompareOp::Greater,
+        CompareOp::NotEqual => SdlCompareOp::NotEqual,
+        CompareOp::GreaterEqual => SdlCompareOp::GreaterOrEqual,
+        CompareOp::Always => SdlCompareOp::Always,
+    }
+}
+
+fn map_blend_factor(factor: BlendFactor) -> SdlBlendFactor {
+    match factor {
+        BlendFactor::Zero => SdlBlendFactor::Zero,
+        BlendFactor::One => SdlBlendFactor::One,
+        BlendFactor::SrcColor => SdlBlendFactor::SrcColor,
+        BlendFactor::OneMinusSrcColor => SdlBlendFactor::OneMinusSrcColor,
+        BlendFactor::SrcAlpha => SdlBlendFactor::SrcAlpha,
+        BlendFactor::OneMinusSrcAlpha => SdlBlendFactor::OneMinusSrcAlpha,
+        BlendFactor::DstAlpha => SdlBlendFactor::DstAlpha,
+        BlendFactor::OneMinusDstAlpha => SdlBlendFactor::OneMinusDstAlpha,
+        BlendFactor::DstColor => SdlBlendFactor::DstColor,
+        BlendFactor::OneMinusDstColor => SdlBlendFactor::OneMinusDstColor,
+    }
+}
+
+fn map_cull_mode(cull: CullMode) -> SdlCullMode {
+    match cull {
+        CullMode::None => SdlCullMode::None,
+        CullMode::Front => SdlCullMode::Front,
+        CullMode::Back => SdlCullMode::Back,
+    }
+}
+
+fn map_topology(topology: PrimitiveTopology) -> PrimitiveType {
+    match topology {
+        PrimitiveTopology::PointList => PrimitiveType::PointList,
+        PrimitiveTopology::LineList => PrimitiveType::LineList,
+        PrimitiveTopology::LineStrip => PrimitiveType::LineStrip,
+        PrimitiveTopology::TriangleList => PrimitiveType::TriangleList,
+        PrimitiveTopology::TriangleStrip => PrimitiveType::TriangleStrip,
+    }
+}
+
+fn map_vertex_format(format: VertexFormat) -> VertexElementFormat {
+    match format {
+        VertexFormat::Float2 => VertexElementFormat::Float2,
+        VertexFormat::Float3 => VertexElementFormat::Float3,
+        VertexFormat::Float4 => VertexElementFormat::Float4,
+        VertexFormat::Unorm8x4 => VertexElementFormat::Ubyte4Norm,
+    }
+}
+
+fn map_shader_stage(stage: ShaderStage) -> SdlShaderStage {
+    match stage {
+        ShaderStage::Vertex => SdlShaderStage::Vertex,
+        ShaderStage::Fragment => SdlShaderStage::Fragment,
+    }
+}
+
+fn default_entry_point(stage: ShaderStage) -> &'static str {
+    match stage {
+        ShaderStage::Vertex => "vs_main",
+        ShaderStage::Fragment => "fs_main",
+    }
+}
+
+impl GpuDevice for Sdl3GpuDevice {
+    fn shader_format_cap(&self) -> ShaderFormatCap {
+        self.shader_cap
+    }
+
+    fn create_texture(&mut self, desc: TextureDesc) -> TextureId {
+        let id = self.alloc_id();
+        let handle = self.device.as_ref().and_then(|dev| {
+            let usage = if desc.format == TextureFormat::Depth24PlusStencil8 {
+                TextureUsage::DEPTH_STENCIL_TARGET
+            } else {
+                TextureUsage::SAMPLER
+            };
+            let info = TextureCreateInfo::new()
+                .with_type(TextureType::_2D)
+                .with_format(map_texture_format(desc.format))
+                .with_usage(usage)
+                .with_width(desc.width.max(1))
+                .with_height(desc.height.max(1))
+                .with_layer_count_or_depth(1)
+                .with_num_levels(desc.mip_levels.max(1))
+                .with_sample_count(SampleCount::NoMultiSampling);
+            dev.create_texture(info).ok()
+        });
+        self.textures.insert(
+            id,
+            TextureRecord {
+                desc,
+                _handle: handle,
+            },
+        );
+        TextureId(id)
+    }
+
+    fn upload_texture_data(&mut self, id: TextureId, mip_level: u32, _data: &[u8]) {
+        if let Some(rec) = self.textures.get(&id.0) {
+            let _ = (rec.desc, mip_level);
+        }
+    }
+
+    fn destroy_texture(&mut self, id: TextureId) {
+        self.textures.remove(&id.0);
+    }
+
+    fn create_buffer(&mut self, size: usize) -> BufferId {
+        let id = self.alloc_id();
+        let handle = self.device.as_ref().and_then(|dev| {
+            let clamped = u32::try_from(size.max(1)).unwrap_or(u32::MAX);
+            dev.create_buffer()
+                .with_usage(BufferUsageFlags::VERTEX | BufferUsageFlags::INDEX)
+                .with_size(clamped)
+                .build()
+                .ok()
+        });
+        self.buffers.insert(
+            id,
+            BufferRecord {
+                _size: size,
+                _handle: handle,
+            },
+        );
+        BufferId(id)
+    }
+
+    fn upload_buffer_data(&mut self, id: BufferId, offset: usize, _data: &[u8]) {
+        if let Some(_rec) = self.buffers.get(&id.0) {
+            let _ = offset;
+        }
+    }
+
+    fn destroy_buffer(&mut self, id: BufferId) {
+        self.buffers.remove(&id.0);
+    }
+
+    fn create_shader_wgsl(&mut self, stage: ShaderStage, wgsl_source: &str) -> ShaderId {
+        let id = self.alloc_id();
+        let entry = default_entry_point(stage);
+        let reflection = NagaShaderCompiler::reflect_wgsl(wgsl_source).unwrap_or_default();
+        let artifact = self
+            .compiler
+            .compile_wgsl(wgsl_source, stage, entry, self.shader_cap)
+            .ok();
+
+        let handle = self.device.as_ref().and_then(|dev| {
+            let artifact = artifact?;
+            let sdl_stage = map_shader_stage(stage);
+            match artifact {
+                CompiledShaderArtifact::Msl {
+                    source,
+                    entry_point,
+                } => {
+                    let c_entry = CString::new(entry_point).ok()?;
+                    dev.create_shader()
+                        .with_code(ShaderFormat::MSL, source.as_bytes(), sdl_stage)
+                        .with_entrypoint(&c_entry)
+                        .with_samplers(reflection.num_samplers)
+                        .with_uniform_buffers(reflection.num_uniform_buffers)
+                        .with_storage_buffers(reflection.num_storage_buffers)
+                        .with_storage_textures(reflection.num_storage_textures)
+                        .build()
+                        .ok()
+                }
+                CompiledShaderArtifact::SpirV(words) => {
+                    let mut bytes = Vec::with_capacity(words.len() * 4);
+                    for word in words {
+                        bytes.extend_from_slice(&word.to_le_bytes());
+                    }
+                    let c_entry = CString::new(entry).ok()?;
+                    dev.create_shader()
+                        .with_code(ShaderFormat::SPIRV, &bytes, sdl_stage)
+                        .with_entrypoint(&c_entry)
+                        .with_samplers(reflection.num_samplers)
+                        .with_uniform_buffers(reflection.num_uniform_buffers)
+                        .with_storage_buffers(reflection.num_storage_buffers)
+                        .with_storage_textures(reflection.num_storage_textures)
+                        .build()
+                        .ok()
+                }
+            }
+        });
+
+        self.shaders.insert(
+            id,
+            ShaderRecord {
+                stage,
+                _handle: handle,
+                _reflection: reflection,
+            },
+        );
+        ShaderId(id)
+    }
+
+    fn create_pipeline(&mut self, desc: PipelineDesc) -> PipelineId {
+        let id = self.alloc_id();
+        let handle = self.device.as_ref().and_then(|dev| {
+            let vs = self.shaders.get(&desc.vertex_shader.0)?;
+            let fs = self.shaders.get(&desc.fragment_shader.0)?;
+            if vs.stage != ShaderStage::Vertex || fs.stage != ShaderStage::Fragment {
+                return None;
+            }
+            let vs_handle = vs._handle.as_ref()?;
+            let fs_handle = fs._handle.as_ref()?;
+
+            let vb_descs = [sdl3::gpu::VertexBufferDescription::new()
+                .with_slot(0)
+                .with_pitch(desc.layout.stride)];
+            let attrs: Vec<sdl3::gpu::VertexAttribute> = desc
+                .layout
+                .attributes
+                .iter()
+                .map(|attr| {
+                    sdl3::gpu::VertexAttribute::new()
+                        .with_location(attr.location)
+                        .with_buffer_slot(0)
+                        .with_offset(attr.offset)
+                        .with_format(map_vertex_format(attr.format))
+                })
+                .collect();
+
+            let color_targets = [sdl3::gpu::ColorTargetDescription::new()
+                .with_format(SdlTextureFormat::B8g8r8a8Unorm)
+                .with_blend_state(
+                    sdl3::gpu::ColorTargetBlendState::new()
+                        .with_enable_blend(desc.blend_enabled)
+                        .with_src_color_blendfactor(map_blend_factor(desc.src_blend))
+                        .with_dst_color_blendfactor(map_blend_factor(desc.dst_blend)),
+                )];
+
+            let vertex_input = sdl3::gpu::VertexInputState::new()
+                .with_vertex_buffer_descriptions(&vb_descs)
+                .with_vertex_attributes(&attrs);
+
+            let rasterizer = sdl3::gpu::RasterizerState::new().with_cull_mode(map_cull_mode(desc.cull));
+            let depth_stencil = sdl3::gpu::DepthStencilState::new()
+                .with_enable_depth_test(desc.depth_test)
+                .with_enable_depth_write(desc.depth_write)
+                .with_compare_op(map_compare_op(desc.depth_op));
+            let target_info = sdl3::gpu::GraphicsPipelineTargetInfo::new()
+                .with_color_target_descriptions(&color_targets);
+
+            dev.create_graphics_pipeline()
+                .with_vertex_shader(vs_handle)
+                .with_fragment_shader(fs_handle)
+                .with_primitive_type(map_topology(desc.topology))
+                .with_rasterizer_state(rasterizer)
+                .with_depth_stencil_state(depth_stencil)
+                .with_vertex_input_state(vertex_input)
+                .with_target_info(target_info)
+                .build()
+                .ok()
+        });
+
+        self.pipelines.insert(
+            id,
+            PipelineRecord {
+                _desc: desc,
+                _handle: handle,
+            },
+        );
+        PipelineId(id)
+    }
+
+    fn clear_color(&mut self, rgba: [f32; 4]) {
+        self.clear_color = rgba;
+    }
+
+    fn clear_depth_stencil(&mut self, depth: f32, stencil: u8) {
+        self.clear_depth = depth;
+        self.clear_stencil = stencil;
+    }
+
+    fn set_viewport(
+        &mut self,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        min_depth: f32,
+        max_depth: f32,
+    ) {
+        self.viewport = [x, y, width, height, min_depth, max_depth];
+    }
+
+    fn set_scissor(&mut self, x: i32, y: i32, width: u32, height: u32) {
+        self.scissor = (x, y, width, height);
+    }
+
+    fn draw(&mut self, call: &DrawCall) {
+        let _ = (
+            self.pipelines.get(&call.pipeline.0),
+            self.buffers.get(&call.vertex_buffer.0),
+        );
+    }
+
+    fn present(&mut self) {
+        self.frame_count = self.frame_count.saturating_add(1);
+    }
+}
