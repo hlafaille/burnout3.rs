@@ -368,14 +368,15 @@ pub fn run_xbe_image(
     b3_rw_shim::driver_xbox::register_core(&mut dispatch, rw_driver_state);
     b3_rw_shim::pipe_xbox::register_all(&mut dispatch, pipe_ctx);
 
-    // Register lifted/recompiled guest code.
-    register_lifted(&mut dispatch);
-
-    // Bind manifest symbols and offline XOnline/XNet stubs when a manifest is provided.
+    // Bind manifest symbols and offline XOnline/XNet stubs first so explicit
+    // lifted/native overrides registered below always win.
     if let Some(m) = manifest {
         register_offline_network_stubs(&mut dispatch, m);
         dispatch.bind_manifest(m);
     }
+
+    // Register lifted/recompiled guest code and verified VA overrides.
+    register_lifted(&mut dispatch);
 
     if cfg.trace_shims {
         eprintln!(
