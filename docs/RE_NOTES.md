@@ -155,4 +155,15 @@ All addresses are guest virtual addresses from `D:\default.xbe`.
 ## Current Bringup Status
 - **Working:** Full boot past all 42 boot/track files, past all 3 intro movies (`#0`, `#1`, `#2`), live **title screen**, **main menu with working navigation**, **working Burnout 3 SFX**, **crystal-clear EA Trax & movie/menu WMA background music** (lifted Microsoft WMA decoder `0x00302272..0x0030C900` in `b3-lifted-1d`/`1e`; fixing the `iced-x86` `fxch st(1)` lifter bug in `sub_0030B61B`'s FFT twiddle generator jumped lag-1 autocorrelation from `-0.017` to `+0.986` and dropped `mean|dL|` from `5138.5` to `594.6`), host-backed **`U:\` savegame partition** (`target/xbox-fs/U`) with pure-Rust FIPS 180-4 SHA-1 (`XcSHAInit`/`Update`/`Final` ordinals `335`/`336`/`337`), crisp fonts/text, `D3DDevice_SetPalette` (`0x0034DE60`) + `D3DFMT_P8` (`0x0B`), `D3DDevice_MakeSpace_inner` (`0x003518E0`), aspect-ratio-preserving resizable window scaling, and monotonic clock-driven 48 kHz `SDL_AudioStream` pump (50 ms prebuffer).
 - **Note on `fxch st(1)` fix (`46dd59e`):** `crates/b3-recomp/src/fpu_sse.rs` is fixed, and shards `b3-lifted-05`, `06`, `1d`, and `1e` are patched in-place. Shards `04`, `07`, `08`, `09`, `0a`, and `1f` still have pre-fix `fxch st(1)` lines until regenerated or patched.
-- **Next:** Push into **3D gameplay** (Single Event / Race / Crash mode) and/or replace the intro `.xmv` skip stub with a pure-Rust XMV video decoder.
+- **Next:** Push into **3D gameplay** (Single Event / Race / Crash mode) and consider lifting/handling `0xF000_0000` write-combining alias & `D3DDevice_GetDisplayFieldStatus` (`0x0034E0A0`) directly in the runtime/D3D8 shim crates so newly regenerated runners get XMV playback automatically.
+
+## XMV Video Playback Findings (Real Lifted Decoder in `b3-lifted-1d`)
+- All 74 Xbox XMV (WMV2) decoder functions (`0x002CC53A..0x002Dxxxx`) run unmodified in `b3-lifted-1d` with zero traps once the 5 skip stubs are removed.
+- Key functions:
+  - `0x002CC53A`: `XMVDecoder_CreateDecoderForPackets`
+  - `0x002CC935`: `XMVDecoder_GetVideoDescriptor`
+  - `0x002CCB1C`: `XMVDecoder_GetNextFrame`
+  - `0x002CDC6D`: `ConvertYUVToSurface(pDecoder, pSurface)` — calls `0x0034FB80` (`D3DSurface_GetDesc` → `0x003521F0`) and `0x0034FBA0` (`D3DSurface_LockRect` → `0x003524D0`), then dispatches by `desc.Format`: `0x12` (`LIN_A8R8G8B8`) → `0x002CDA91`, `0x1E` → `0x002CD6B6`, `0x24` (`YUY2`) → `0x002CD36E`.
+  - `0x0034E0A0`: `D3DDevice_GetDisplayFieldStatus` — reads `VBlankCount` from `*(u32*)(0x0035FB48) + 0x1DE8`. Without a 60 Hz clock advancing it, `sub_002CCB1C` sees `elapsed == 0` forever and stops decoding after frame 1.
+  - `0x003524D0`: `D3DSurface_LockRect` — when `D3DLOCK_TILED` (`0x40`) is passed, ORs `pBits` with `0xF000_0000` (Xbox write-combining alias). On our flat 4 GiB arena without `0xF000_0000` → `0x0000_0000` mirroring, `sub_002CDA91` wrote all `307,200` ARGB pixels to `0xF21B1400`/`0xF22DD400` while D3D8 sampled all-zero `0x021B1400`/`0x022DD400`.
+- Mirroring `0xF000_0000 | surf_data` → `surf_data` after `sub_002CDC6D` and advancing `0x0034E0A0` at 60 Hz from a monotonic clock produces live double-buffered `640×480` `LinearA8R8G8B8` video frames (`nz=333,263`, `alpha_nz=307,200`, `max=255`).
