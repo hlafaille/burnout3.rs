@@ -45,10 +45,17 @@ All addresses are guest virtual addresses from `D:\default.xbe`.
 ### DirectSound (`dsound`)
 | Guest VA | Symbol | ABI / Signature | Notes |
 | --- | --- | --- | --- |
+| `0x002F4217` | `IDirectSoundBuffer_Release` | `stdcall(4)` | Bound to `b3-xbox-dsound` |
 | `0x002F422D` | `DirectSoundUseFullHRTF` | `stdcall(0)` | Returns `S_OK` |
+| `0x002F5620` | `IDirectSoundBuffer_SetHeadroom` | `stdcall(8)` | Bound to `b3-xbox-dsound` |
+| `0x002F563C` | `IDirectSoundBuffer_SetVolume` | `stdcall(8)` | Bound to `b3-xbox-dsound` |
+| `0x002F56D4` | `IDirectSoundBuffer_SetPlayRegion` | `stdcall(12)` | Bound to `b3-xbox-dsound` |
+| `0x002F5730` | `IDirectSoundBuffer_SetCurrentPosition` | `stdcall(8)` | Bound to `b3-xbox-dsound` |
 | `0x002F5756` | `IDirectSoundStream_SetMixBinVolumes` | `stdcall(8)` | `(pStream, pMixBinVolumePairs)` |
-| `0x002F575B` | `IDirectSoundStream_Pause` | `stdcall(8)` | `(pStream, dwPause)` (`1` = pause, `0` = resume) |
+| `0x002F575B` | `IDirectSoundStream_Pause` | `stdcall(8)` | `(pStream, dwPause)` (`1` = pause, `0` = resume). Bound to `b3-xbox-dsound` |
 | `0x002F5760` | `IDirectSoundStream_FlushEx` | `stdcall(16)` | `(pStream, rtTimeStamp, dwFlags)` |
+| `0x002F6038` | `IDirectSoundBuffer_SetFrequency` | `stdcall(8)` | Bound to `b3-xbox-dsound` |
+| `0x002F60F0` | `IDirectSoundBuffer_SetBufferData` | `stdcall(12)` | Bound to `b3-xbox-dsound` |
 | `0x002F6110` | `IDirectSoundStream_SetMixBins` | `stdcall(8)` | `(pStream, pMixBins)`. Bound to `b3-xbox-dsound` |
 | `0x002F6770` | `IDirectSoundStream_SetFormat` | `stdcall(8)` | `(pStream, pWaveFormatEx)`. Bound to `b3-xbox-dsound` |
 | `0x002F6C30` | `IDirectSound_CommitDeferredSettings` | `stdcall(4)` | Returns `S_OK` |
