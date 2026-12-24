@@ -70,6 +70,7 @@ enum ReadOnlySource {
 pub struct VirtualFileSystem {
     d_drive: Option<ReadOnlySource>,
     t_drive: Option<PathBuf>,
+    u_drive: Option<PathBuf>,
     z_drive: Option<PathBuf>,
 }
 
@@ -84,6 +85,7 @@ impl VirtualFileSystem {
         Self {
             d_drive: None,
             t_drive: None,
+            u_drive: None,
             z_drive: None,
         }
     }
@@ -108,6 +110,13 @@ impl VirtualFileSystem {
         let p = path.as_ref().to_path_buf();
         fs::create_dir_all(&p)?;
         self.t_drive = Some(p);
+        Ok(())
+    }
+
+    pub fn mount_u_dir(&mut self, path: impl AsRef<Path>) -> Result<(), XisoError> {
+        let p = path.as_ref().to_path_buf();
+        fs::create_dir_all(&p)?;
+        self.u_drive = Some(p);
         Ok(())
     }
 
@@ -136,6 +145,10 @@ impl VirtualFileSystem {
             },
             'T' => self
                 .t_drive
+                .as_deref()
+                .is_some_and(|root| resolve_host_path(root, &rel, true).is_some()),
+            'U' => self
+                .u_drive
                 .as_deref()
                 .is_some_and(|root| resolve_host_path(root, &rel, true).is_some()),
             'Z' => self
@@ -170,7 +183,7 @@ impl VirtualFileSystem {
                 }
                 None => None,
             },
-            'T' | 'Z' => {
+            'T' | 'U' | 'Z' => {
                 let root = self.writable_dir(drive)?;
                 let p = resolve_host_path(root, &rel, true)?;
                 let meta = fs::metadata(p).ok()?;
@@ -202,7 +215,7 @@ impl VirtualFileSystem {
                 }
                 None => false,
             },
-            'T' | 'Z' => self
+            'T' | 'U' | 'Z' => self
                 .writable_dir(drive)
                 .and_then(|root| resolve_host_path(root, &rel, true))
                 .is_some_and(|p| p.is_dir()),
@@ -233,7 +246,7 @@ impl VirtualFileSystem {
                 }
                 None => Err(XisoError::EntryNotFound(xbox_path.to_string())),
             },
-            'T' | 'Z' => {
+            'T' | 'U' | 'Z' => {
                 let root = self
                     .writable_dir(drive)
                     .ok_or_else(|| XisoError::EntryNotFound(xbox_path.to_string()))?;
@@ -259,7 +272,7 @@ impl VirtualFileSystem {
                 }
                 None => Err(XisoError::EntryNotFound(xbox_path.to_string())),
             },
-            'T' | 'Z' => {
+            'T' | 'U' | 'Z' => {
                 let root = self
                     .writable_dir(drive)
                     .ok_or_else(|| XisoError::EntryNotFound(xbox_path.to_string()))?;
@@ -331,7 +344,7 @@ impl VirtualFileSystem {
                 Some(ReadOnlySource::Dir(root)) => list_host_dir(root, &rel, xbox_path),
                 None => Err(XisoError::EntryNotFound(xbox_path.to_string())),
             },
-            'T' | 'Z' => {
+            'T' | 'U' | 'Z' => {
                 let root = self
                     .writable_dir(drive)
                     .ok_or_else(|| XisoError::EntryNotFound(xbox_path.to_string()))?;
@@ -344,6 +357,7 @@ impl VirtualFileSystem {
     fn writable_dir(&self, drive: char) -> Option<&Path> {
         match drive {
             'T' => self.t_drive.as_deref(),
+            'U' => self.u_drive.as_deref(),
             'Z' => self.z_drive.as_deref(),
             _ => None,
         }
