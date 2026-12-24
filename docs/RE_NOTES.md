@@ -49,6 +49,8 @@ All addresses are guest virtual addresses from `D:\default.xbe`.
 | `0x002F422D` | `DirectSoundUseFullHRTF` | `stdcall(0)` | Returns `S_OK` |
 | `0x002F5620` | `IDirectSoundBuffer_SetHeadroom` | `stdcall(8)` | Bound to `b3-xbox-dsound` |
 | `0x002F563C` | `IDirectSoundBuffer_SetVolume` | `stdcall(8)` | Bound to `b3-xbox-dsound` |
+| `0x002F5674` | `IDirectSoundBuffer_Play` | `stdcall(16)` | `(pBuf, 0, dwPriority, dwFlags)`. Bound to `b3-xbox-dsound` |
+| `0x002F56B0` | `IDirectSoundBuffer_StopEx` | `stdcall(16)` | `(pBuf, rtTimeStampLo, rtTimeStampHi, dwFlags)`. Bound to `b3-xbox-dsound` |
 | `0x002F56D4` | `IDirectSoundBuffer_SetPlayRegion` | `stdcall(12)` | Bound to `b3-xbox-dsound` |
 | `0x002F5730` | `IDirectSoundBuffer_SetCurrentPosition` | `stdcall(8)` | Bound to `b3-xbox-dsound` |
 | `0x002F5756` | `IDirectSoundStream_SetMixBinVolumes` | `stdcall(8)` | `(pStream, pMixBinVolumePairs)` |
