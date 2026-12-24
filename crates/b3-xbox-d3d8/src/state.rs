@@ -140,4 +140,22 @@ pub fn register(table: &mut DispatchTable, ctx: Arc<D3d8Context>) {
             }),
         );
     }
+
+    {
+        let c = Arc::clone(&ctx);
+        table.register_native_symbol(
+            "D3DDevice_SetPalette",
+            Arc::new(move |cpu, mem, _| {
+                // (Stage, pPalette)
+                let stage = read_stack_arg(cpu, mem, 0)? as usize;
+                let pal_va = read_stack_arg(cpu, mem, 1)?;
+                if stage < 4 {
+                    let mut st = c.state.lock().unwrap();
+                    st.bound_palettes[stage] = pal_va;
+                }
+                return_with_abi(cpu, mem, Abi::Stdcall { stack_bytes: 8 }, S_OK)?;
+                Ok(())
+            }),
+        );
+    }
 }

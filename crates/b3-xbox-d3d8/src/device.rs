@@ -95,6 +95,10 @@ pub fn register(table: &mut DispatchTable, ctx: Arc<D3d8Context>) {
                 st.back_buffer_va = bb_va;
                 st.depth_stencil_va = ds_va;
                 let dummy_ps_va = alloc_guest_region(&mut st, mem, 0x100, 16);
+                let dummy_dma_va = alloc_guest_region(&mut st, mem, 0x100, 16);
+                mem.write_u32(p_device_va.wrapping_add(0x0024), push_base_va)?;
+                mem.write_u32(p_device_va.wrapping_add(0x0028), push_limit_va)?;
+                mem.write_u32(p_device_va.wrapping_add(0x0030), dummy_dma_va)?;
                 mem.write_u32(p_device_va.wrapping_add(0x0794), dummy_ps_va)?;
                 mem.write_u32(p_device_va.wrapping_add(0x1A04), bb_va)?;
                 mem.write_u32(p_device_va.wrapping_add(0x1A08), ds_va)?;

@@ -68,6 +68,7 @@ fn resolve_guest_d3d_texture(
         0x05 => (XboxTexFormat::R5G6B5, (width * height * 2) as usize),
         0x02 => (XboxTexFormat::A1R5G5B5, (width * height * 2) as usize),
         0x04 => (XboxTexFormat::A4R4G4B4, (width * height * 2) as usize),
+        0x0B => (XboxTexFormat::P8, (width * height) as usize),
         0x12 => (XboxTexFormat::LinearA8R8G8B8, (width * height * 4) as usize),
         0x24 => (XboxTexFormat::Yuy2, (width * height * 2) as usize),
         _ => return None,
@@ -273,6 +274,31 @@ pub fn register(table: &mut DispatchTable, ctx: Arc<D3d8Context>) {
                         if let Some((data_va, tw, th, xfmt, byte_len)) = resolved_tex {
                             let mut raw = vec![0u8; byte_len];
                             if mem.read_bytes(data_va, &mut raw).is_ok() {
+                                let palette_opt: Option<[[u8; 4]; 256]> = if xfmt == XboxTexFormat::P8 {
+                                    let pal_va = st.bound_palettes[0];
+                                    let pal_data_va = if pal_va != 0 {
+                                        mem.read_u32(pal_va.wrapping_add(4)).unwrap_or(0)
+                                    } else {
+                                        0
+                                    };
+                                    if pal_data_va != 0 {
+                                        let mut pbuf = [0u8; 1024];
+                                        if mem.read_bytes(pal_data_va, &mut pbuf).is_ok() {
+                                            let mut pal = [[0u8; 4]; 256];
+                                            for (i, slot) in pal.iter_mut().enumerate() {
+                                                let o = i * 4;
+                                                *slot = [pbuf[o], pbuf[o + 1], pbuf[o + 2], pbuf[o + 3]];
+                                            }
+                                            Some(pal)
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                };
                                 if let Ok(tid) = bridge.upload_or_get_guest_texture(
                                     &mut *gpu,
                                     data_va,
@@ -280,7 +306,7 @@ pub fn register(table: &mut DispatchTable, ctx: Arc<D3d8Context>) {
                                     th,
                                     xfmt,
                                     &raw,
-                                    None,
+                                    palette_opt.as_ref(),
                                 ) {
                                     bound_tex = Some(tid);
                                     tex_wh = (tw as f32, th as f32);

@@ -1,0 +1,132 @@
+# Burnout 3: Takedown — Reverse Engineering & Bringup Notes
+
+Living reference for retail **Burnout 3: Takedown** (Xbox, Title ID `0x4541005b`, XDK `1.0.5849`).
+All addresses are guest virtual addresses from `D:\default.xbe`.
+
+## Verified Retail XDK `1.0.5849` Symbol Map
+
+### Direct3D 8 (`d3d8`)
+| Guest VA | Symbol | ABI / Signature | Notes |
+| --- | --- | --- | --- |
+| `0x0034C2E0` | `D3DDevice_Clear` | `stdcall(24)` | `(Count, pRects, Flags, Color, Z, Stencil)` |
+| `0x0034C8A0` | `D3DResource_Release` | `stdcall(4)` | `(pResource)` |
+| `0x0034CAF0` | `D3DDevice_GetDisplayMode` | `stdcall(4)` | Writes `640, 480, 60, 0, 0x12` (`D3DFMT_LIN_X8R8G8B8`) |
+| `0x0034D530` | `D3DDevice_SetViewport` | `stdcall(4)` | `(pViewport)` |
+| `0x0034DCA0` | `D3DDevice_SetTexture` | `stdcall(8)` | `(Stage, pTexture)`. Writes `pDev + 0x0F88 + stage*4`. |
+| `0x0034DE60` | `D3DDevice_SetPalette` | `stdcall(8)` | `(Stage, pPalette)`. Writes `pDev + 0x0F98 + stage*4`. |
+| `0x0034E0E0` | `D3DDevice_SetTile` | `stdcall(0)` | Stubbed ok |
+| `0x0034F6D0` | `D3DDevice_SetPixelShader` | `stdcall(4)` | |
+| `0x0034F9A0` | `D3DDevice_SetVertexShader` | `stdcall(4)` | Handle `0x00000008` = pre-transformed 2D (`stride=24`) |
+| `0x0034FD80` | `D3DDevice_DrawVerticesUP` | `stdcall(16)` | `(PrimitiveType, VertexCount, pData, Stride)` |
+| `0x00351090` | `D3DDevice_Swap` | `stdcall(4)` | `(Flags)` |
+| `0x00351490` | `D3DDevice_MakeSpace` | `stdcall(4)` | Returns `m_pPush` |
+| `0x00351770` | `D3DDevice_BlockOnTime` | `stdcall(4)` | Stubbed ok |
+| `0x003518E0` | `D3DDevice_MakeSpace_inner` | `stdcall(8)` | Resets `m_pPush` (`[pDev+0x00]`) to `m_pPushBase` (`[pDev+0x24]`) |
+| `0x00351A30` | `D3DDevice_KickOff` | `stdcall(0)` | Stubbed ok |
+| `0x00351BD0` | `D3DDevice_BlockUntilIdle` | `stdcall(0)` | Stubbed ok |
+| `0x00351D00` | `Direct3D_CreateDevice` | `stdcall(24)` | Writes `*ppDevice` and global `0x0035FB48` |
+| `0x00355390` | `D3DDevice_SetRenderState_Simple` | `stdcall(8)` | `(State, Value)` |
+| `0x003558A0` | `FlushPixelShaderState` | `stdcall(0)` | Stubbed ok |
+| `0x00355F50` | `LazySetState` | `stdcall(0)` | Stubbed ok |
+| `0x003568C5` | `CMiniport_DestroyTile` | `stdcall(8)` | Stubbed ok |
+
+### XMV (Xbox Movie Player)
+| Guest VA | Symbol | ABI / Signature | Notes |
+| --- | --- | --- | --- |
+| `0x002CC30D` | `XMVDecoder_CreateDecoderForFile` | `stdcall(12)` | Calls `0x002CC53A` internally |
+| `0x002CC53A` | `XMVDecoder_CreateDecoderForPackets` | `stdcall(24)` | `(Flags, pPacket, PacketSize, pfnGetNext, pfnRelease, ppDecoder)` (`ppDecoder` is arg 5) |
+| `0x002CC851` | `XMVDecoder_CloseDecoder` | `stdcall(4)` | `(pDecoder)` |
+| `0x002CC935` | `XMVDecoder_GetVideoDescriptor` | `stdcall(8)` | `(pDecoder, pDesc)`. **`XMVVIDEO_DESC` is 16 bytes** (4 DWORDs), NOT 20! |
+| `0x002CC951` | `XMVDecoder_TerminatePlayback` | `stdcall(4)` | `(pDecoder)` |
+| `0x002CCB1C` | `XMVDecoder_GetNextFrame` | `stdcall(16)` | `(pDecoder, pSurface, pResult, pTime)`. `pResult=1` sets frame-ready (`+0x63`), `pResult=2` sets EOF (`+0x61`). |
+
+> **Important:** Return `pResult = 1` for the first frame(s) of **each** movie (reset counter in `CreateDecoderForPackets`), then `2` (`END_OF_FILE`). Returning `2` on call #0 loops forever on `LOADING`; returning `2` without resetting between movies stalls movie #1 (`englis30.xmv` -> EA -> Criterion).
+
+### DirectSound (`dsound`)
+| Guest VA | Symbol | ABI / Signature | Notes |
+| --- | --- | --- | --- |
+| `0x002F422D` | `DirectSoundUseFullHRTF` | `stdcall(0)` | Returns `S_OK` |
+| `0x002F6C30` | `IDirectSound_CommitDeferredSettings` | `stdcall(4)` | Returns `S_OK` |
+| `0x002F7128` | `IDirectSound_CreateSoundBuffer` | `stdcall` | Bound to `b3-xbox-dsound` |
+| `0x002F7170` | `IDirectSound_SetDistanceFactor` | `stdcall(12)` | Returns `S_OK` |
+| `0x002F7194` | `IDirectSound_SetOrientation` | `stdcall(32)` | Returns `S_OK` |
+| `0x002F7237` | `IDirectSound_SetPosition` | `stdcall(20)` | Returns `S_OK` |
+| `0x002F7432` | `DirectSoundCreate` | `stdcall(12)` | Bound to `b3-xbox-dsound` |
+| `0x002F7479` | `DirectSoundCreateBuffer` | `stdcall` | Bound to `b3-xbox-dsound` |
+| `0x002FE3D7` | `CMcpxApu::Initialize` | `stdcall(0)` | Skips raw MCPX MMIO init, returns `S_OK` |
+| `0x00301023` | `IDirectSoundStream_GetStatus` | `stdcall(8)` | Return `2` for caller `0x001CE7C7`, `0` otherwise |
+| `0x001CEB10` | `stream_is_busy_001ceb10` | `cdecl` | Return `0` (idle) |
+
+### XNet / XAPI / XPP / Game Helpers
+| Guest VA | Symbol | ABI / Signature | Notes |
+| --- | --- | --- | --- |
+| `0x001CFCCB` | `XMountUtilityDrive` | `stdcall(4)` | Returns `1` (`Z:\` is host-backed) |
+| `0x001CFDD0` | `XGetDiskSectorSizeA` | `stdcall(4)` | `2048` for `D:\`, `512` otherwise |
+| `0x002004B0` | `rw::sub_002004b0` | custom (`eax=esi`) | Skipped by CFG discovery (jump table at `0x0020052C`) |
+| `0x0020A3F0` | `audio_load_0020a3f0` | `cdecl` | Skips DSP binary load (`Sound/DSP/B3XboxFx.bin`), returns `1` |
+| `0x00339722` | `XNetStartup` | `stdcall(4)` | Returns `0` (offline) |
+| `0x00339739` | `WSAStartup` | `stdcall(8)` | Writes version + `0x0202`, returns `0` |
+| `0x0033BB1C` | `xnet::sub_0033bb1c` | `stdcall(4)` | Returns `0` |
+| `0x0033E4DF` | `CXn_DoWork` | `thiscall(0)` | Returns `0` |
+| `0x00363D8A` | `XInitDevices` | `stdcall(8)` | Returns `0` (SDL_Gamepad replaces XPP USB) |
+
+## Key Guest Globals & Struct Layouts
+
+### Key Globals
+- `0x0035FB48`: `D3DDevice* g_pDevice`
+- `0x004A1B78`: Active retail 2D/UI `D3DTexture*` (used when `bound_textures[0]` is empty or uninitialized)
+- `0x007591E4`: Game's pointer to `D3DDevice*`
+- `0x007592EC`, `0x007592F8`, `0x00759310`, `0x00759338`: RenderWare `stdFunc` raster table slots
+
+### `D3DDevice` Offsets (XDK `1.0.5849`)
+- `+0x0000`: `m_pPush`
+- `+0x0004`: `m_pPushLimit`
+- `+0x0024`: `m_pPushBase`
+- `+0x0028`: `m_pPushMax`
+- `+0x0030`: `pControlDma` (must be non-null if lifted `MakeSpace` runs)
+- `+0x0794`: `m_pPixelShader`
+- `+0x0F88`: `m_pTextures[4]`
+- `+0x0F98`: `m_pPalettes[4]`
+- `+0x1A04`: `m_pBackBuffer`
+- `+0x1A08`: `m_pDepthStencil`
+- `+0x1A14` / `+0x1A18`: Front/back buffer pointers (`bb_va + 0x10` stores `(height-1)<<12 | (width-1)`)
+
+### `D3DTexture` / `D3DPalette` Headers
+- `D3DTexture`:
+  - `+0x00`: `Common` (bits `0x000C0000` indicate texture resource)
+  - `+0x04`: `Data` (guest VA of pixel bytes)
+  - `+0x08`: `Lock`
+  - `+0x0C`: `Format` (`color_fmt = (fmt >> 8) & 0xFF`, `w = 1 << ((fmt >> 20) & 0xF)`, `h = 1 << ((fmt >> 24) & 0xF)`)
+- `D3DPalette`:
+  - `+0x00`: `Common` (`0x00030001` — no `Format` or `Size` fields)
+  - `+0x04`: `Data` (guest VA of 256 × 4-byte BGRA entries)
+
+### `DrawVerticesUP` 24-Byte Vertex Format (`active_vertex_shader == 0x08`)
+- `+0x00`: `x` (`f32`)
+- `+0x04`: `y` (`f32`)
+- `+0x08`: `u` (`f32`, normalized on font atlases or texel-space `0..w` on video quads)
+- `+0x0C`: `v` (`f32`, normalized or texel-space `0..h`)
+- `+0x10`: `color` (`u32` ARGB)
+- `+0x14`: `pad` (`u32`)
+
+### Observed Title / Loading Texture Formats
+- `0x08810F29`: `256×256 DXT5` (`0x0F`) — font atlas (`0x003C9C38`)
+- `0x07710F29`: `128×128 DXT5` (`0x0F`) — background arc/graphics (`0x0111AB00`)
+- `0x05510F29`: `32×32 DXT5` (`0x0F`) — UI accents/lines (`0x0124CF80`)
+- `0x05610C29`: `64×32 DXT1` (`0x0C`) — tiled grid background (`0x0111A680`)
+- `0x05610B29`: `64×32 P8` (`0x0B`) — paletted 8-bit logo/sprites (`0x011F1980`)
+
+## Boot State Machines
+- `0x004D4008 + 0x238` (`s238`): reaches `23` when boot loading finishes
+- `0x004115E8 + 0x5F0` (`s5f0`): reaches `23`
+- `0x004115E8 + 0x544` (`s544`): reaches `2`
+- `0x0040B318 + 0x24` (`st24`): reaches `10`
+- Movie player sub-object at `0x004D4008 + 0x1D0`:
+  - `+0x60`: `started` (`u8`)
+  - `+0x61`: `eof` (`u8`, set when `GetNextFrame` returns `2`)
+  - `+0x63`: `has_frame` (`u8`, set when `GetNextFrame` returns `1`)
+  - `+0x6C` (`0x004D4008 + 0x23C`): movie state (`2` = playing, `0x17` = ready to close, `0x18` = closed)
+
+## Current Bringup Status
+- **Working:** Full boot past all 42 boot/track files, past all 3 intro movies (`#0`, `#1`, `#2`), live **title screen** rendering on macOS Metal via `SDL_GPU` with crisp fonts/text (`A Criterion Games Production / in association with Electronic Arts`, `© 2004 Criterion Software Limited. All rights reserved.`).
+- **In progress:** `D3DDevice_SetPalette` (`0x0034DE60`) + `D3DFMT_P8` (`0x0B`) decoding for the white logo/sprite rectangles, and `D3DDevice_MakeSpace_inner` (`0x003518E0`) pushbuffer wrap fix (previously crashed around frame 14,700).
