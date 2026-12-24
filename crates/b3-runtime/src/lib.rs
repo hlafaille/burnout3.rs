@@ -1,3 +1,5 @@
-//! `b3-runtime` — emulated-runtime core: guest memory, CPU context, dispatch
-//! table, ABI adapters, traps. Filled in by Plan 01 Tasks 2–5; this is the
-//! Wave-0 scaffold stub.
+//! `b3-runtime` — guest memory arena and runtime support primitives.
+
+pub mod memory;
+
+pub use memory::{GUEST_SPACE_SIZE, GuestMemory, GuestPtr, MemFault, PAGE_SIZE, PagePerm};
