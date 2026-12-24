@@ -52,10 +52,17 @@ fn resolve_guest_d3d_texture(
         return None;
     }
     let color_fmt = (fmt_dw >> 8) & 0xFF;
-    let w_shift = (fmt_dw >> 20) & 0xF;
-    let h_shift = (fmt_dw >> 24) & 0xF;
-    let width = 1u32 << w_shift;
-    let height = 1u32 << h_shift;
+    let is_linear = matches!(color_fmt, 0x10 | 0x11 | 0x12 | 0x1E | 0x24 | 0x25);
+    let (width, height) = if is_linear {
+        let size_dw = mem.read_u32(tex_va.wrapping_add(16)).unwrap_or(0);
+        if size_dw != 0 {
+            ((size_dw & 0x0FFF) + 1, ((size_dw >> 12) & 0x0FFF) + 1)
+        } else {
+            (1u32 << ((fmt_dw >> 20) & 0xF), 1u32 << ((fmt_dw >> 24) & 0xF))
+        }
+    } else {
+        (1u32 << ((fmt_dw >> 20) & 0xF), 1u32 << ((fmt_dw >> 24) & 0xF))
+    };
     if width < 2 || height < 2 || width > 2048 || height > 2048 {
         return None;
     }
