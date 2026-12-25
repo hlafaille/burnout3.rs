@@ -39,15 +39,27 @@ struct FixedVertexUniforms {{
 
 struct VertexInput {{
     @location(0) position: vec4<f32>,
-    @location(1) normal: vec3<f32>,
-    @location(2) color: vec4<f32>,
-    @location(3) uv0: vec2<f32>,
-    @location(4) uv1: vec2<f32>,
-    @location(5) uv2: vec2<f32>,
-    @location(6) uv3: vec2<f32>,
-}};
+"#,
+    );
+    if key.lit && !key.pre_transformed_2d {
+        let _ = writeln!(out, "    @location(1) normal: vec3<f32>,");
+    }
+    if key.has_color {
+        let _ = writeln!(out, "    @location(2) color: vec4<f32>,");
+    }
+    let num_uvs = key.num_uv_sets.min(4);
+    for i in 0..num_uvs {
+        let _ = writeln!(out, "    @location({}) uv{i}: vec2<f32>,", 3 + i);
+    }
+    let _ = write!(
+        out,
+        r#"}};
 
-struct VertexOutput {{
+struct VertexOutput {{"#
+    );
+    let _ = write!(
+        out,
+        r#"
     @builtin(position) position: vec4<f32>,
     @location(0) color0: vec4<f32>,
     @location(1) color1: vec4<f32>,
