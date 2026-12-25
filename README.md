@@ -66,20 +66,29 @@ cargo test --workspace
 cargo xtask check-portability
 ```
 
-### 2. Analyze & lift your ISO (locally, into gitignored `generated/`)
+### 2. Run with your own ISO (one command)
+
+On a fresh clone, `./run.sh` automatically runs `cargo xtask codegen` if `generated/` is missing, builds `b3-lifted-runner`, and launches the game:
 
 ```bash
-cargo xtask analyze --iso "Burnout 3 - Takedown.iso"
-cargo xtask codegen --iso "Burnout 3 - Takedown.iso"
+./run.sh "Burnout 3 - Takedown.iso"
 ```
 
-### 3. Run the lifted binary
+Useful flags:
+- `--codegen` — force regenerating `generated/` from the ISO.
+- `--build` — force rebuilding `b3-lifted-runner`.
+- `--headless` — skip creating a window (great for CI/bringup).
+- `--trace-shims` — watch the game's kernel/D3D8/DSound/RW calls scroll by before it inevitably asks for one more function.
+- `--stop-on-trap` — halt immediately on the first unimplemented boundary call (default in `run.sh`).
 
-> **Important:** Run `b3-lifted-runner` inside `generated/lifted/`, **not** the root `burnout3` binary (the root binary intentionally has an empty lifted-code callback so the repo builds cleanly without an ISO).
+### Manual steps (equivalent)
 
 ```bash
-# With an SDL3 window
-cargo run --manifest-path generated/lifted/Cargo.toml --bin b3-lifted-runner -- \
+# Analyze & lift locally into gitignored generated/
+cargo xtask codegen --iso "Burnout 3 - Takedown.iso"
+
+# Run the generated runner (not the root `burnout3` stub binary)
+cargo run --manifest-path generated/lifted/Cargo.toml -p b3-lifted-runner -- \
   --iso "Burnout 3 - Takedown.iso" \
   --manifest generated/symbols/manifest.toml
 
@@ -87,10 +96,10 @@ cargo run --manifest-path generated/lifted/Cargo.toml --bin b3-lifted-runner -- 
 cargo xtask next-trap --headless
 ```
 
-Useful flags:
-- `--headless` — skip creating a window (great for CI/bringup).
-- `--trace-shims` — watch the game's kernel/D3D8/DSound/RW calls scroll by before it inevitably asks for one more function.
-- `--stop-on-trap` — halt immediately on the first unimplemented boundary call.
+### Contributing notes (what not to do)
+- Do **not** edit files under `generated/` directly — `generated/lifted/b3-lifted-runner/src/main.rs` is a thin auto-generated glue binary and is overwritten by `cargo xtask codegen`. Put bringup shims in [lifted_shims.rs](bins/burnout3/src/lifted_shims.rs) or the relevant crate under `crates/`.
+- Do **not** hardcode absolute machine paths in generated `Cargo.toml` files; `b3-recomp::emit_sharded_workspace` emits relative paths into `generated/lifted/`.
+- Do **not** commit `generated/`, ISOs, extracted `.xbe`/assets, or compiled `b3-lifted-runner` binaries.
 
 ---
 

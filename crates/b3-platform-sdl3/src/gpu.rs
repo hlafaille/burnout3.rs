@@ -86,6 +86,63 @@ pub struct Sdl3GpuDevice {
     frame_count: u64,
 }
 
+fn parse_dump_frame_config() -> Option<(u64, String)> {
+    static CFG: std::sync::OnceLock<Option<(u64, String)>> = std::sync::OnceLock::new();
+    CFG.get_or_init(|| {
+        let raw = std::env::var("B3_DUMP_FRAME").ok()?;
+        let (f_str, path) = raw.split_once(':')?;
+        let frame = f_str.trim().parse::<u64>().ok()?;
+        Some((frame, path.trim().to_string()))
+    })
+    .clone()
+}
+
+fn write_dump_ppm(
+    path: &str,
+    frame: u64,
+    w: u32,
+    h: u32,
+    pixels: &[u8],
+    is_bgra: bool,
+) {
+    let pixel_count = (w as usize).saturating_mul(h as usize);
+    let mut rgb = Vec::with_capacity(pixel_count * 3);
+    let mut non_black: u64 = 0;
+    let mut sum_r: u64 = 0;
+    let mut sum_g: u64 = 0;
+    let mut sum_b: u64 = 0;
+    for chunk in pixels.chunks_exact(4).take(pixel_count) {
+        let (r, g, b) = if is_bgra {
+            (chunk[2], chunk[1], chunk[0])
+        } else {
+            (chunk[0], chunk[1], chunk[2])
+        };
+        if r > 2 || g > 2 || b > 2 {
+            non_black += 1;
+        }
+        sum_r += r as u64;
+        sum_g += g as u64;
+        sum_b += b as u64;
+        rgb.push(r);
+        rgb.push(g);
+        rgb.push(b);
+    }
+    if let Some(parent) = std::path::Path::new(path).parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut file_bytes = format!("P6\n{w} {h}\n255\n").into_bytes();
+    file_bytes.extend_from_slice(&rgb);
+    let _ = std::fs::write(path, file_bytes);
+    let denom = pixel_count.max(1) as f64;
+    eprintln!(
+        "DUMP_FRAME f={frame} path={path} size={w}x{h} non_black={:.1}% mean_rgb=({:.1},{:.1},{:.1})",
+        (non_black as f64) * 100.0 / denom,
+        sum_r as f64 / denom,
+        sum_g as f64 / denom,
+        sum_b as f64 / denom,
+    );
+}
+
 // SAFETY: `Sdl3GpuDevice` is owned exclusively (`&mut self` for all mutating operations)
 // and implements `Send` only (not `Sync`).
 unsafe impl Send for Sdl3GpuDevice {}
@@ -718,8 +775,28 @@ impl GpuDevice for Sdl3GpuDevice {
             };
             acquire_us = ta0.elapsed().as_micros();
             if acquired && !raw_swapchain.is_null() {
+                let next_frame = self.frame_count.saturating_add(1);
+                let dump_cfg = parse_dump_frame_config().filter(|(f, _)| *f == next_frame);
+                let dump_tex = if dump_cfg.is_some() {
+                    let info = TextureCreateInfo::new()
+                        .with_type(TextureType::_2D)
+                        .with_format(self.swapchain_format)
+                        .with_usage(TextureUsage::COLOR_TARGET | TextureUsage::SAMPLER)
+                        .with_width(sw_w.max(1))
+                        .with_height(sw_h.max(1))
+                        .with_layer_count_or_depth(1)
+                        .with_num_levels(1)
+                        .with_sample_count(SampleCount::NoMultiSampling);
+                    dev.create_texture(info).ok()
+                } else {
+                    None
+                };
+                let render_target_ptr = dump_tex
+                    .as_ref()
+                    .map_or(raw_swapchain, |t| t.raw());
+
                 let target_info = sdl3::sys::gpu::SDL_GPUColorTargetInfo {
-                    texture: raw_swapchain,
+                    texture: render_target_ptr,
                     mip_level: 0,
                     layer_or_depth_plane: 0,
                     clear_color: sdl3::sys::pixels::SDL_FColor {
@@ -921,6 +998,125 @@ impl GpuDevice for Sdl3GpuDevice {
                     unsafe {
                         sdl3::sys::gpu::SDL_EndGPURenderPass(raw_pass);
                     }
+                }
+
+                if let (Some((_, dump_path)), Some(off_tex)) = (dump_cfg, dump_tex) {
+                    let byte_len = (sw_w.max(1) as usize)
+                        .saturating_mul(sw_h.max(1) as usize)
+                        .saturating_mul(4);
+                    let dl_info = sdl3::sys::gpu::SDL_GPUTransferBufferCreateInfo {
+                        usage: sdl3::sys::gpu::SDL_GPUTransferBufferUsage::DOWNLOAD,
+                        size: byte_len as u32,
+                        props: sdl3::sys::properties::SDL_PropertiesID(0),
+                    };
+                    let dl_buf =
+                        unsafe { sdl3::sys::gpu::SDL_CreateGPUTransferBuffer(dev.raw(), &dl_info) };
+                    let raw_copy = unsafe { sdl3::sys::gpu::SDL_BeginGPUCopyPass(cmd.raw()) };
+                    if !raw_copy.is_null() {
+                        let src_loc = sdl3::sys::gpu::SDL_GPUTextureLocation {
+                            texture: off_tex.raw(),
+                            mip_level: 0,
+                            layer: 0,
+                            x: 0,
+                            y: 0,
+                            z: 0,
+                        };
+                        let dst_loc = sdl3::sys::gpu::SDL_GPUTextureLocation {
+                            texture: raw_swapchain,
+                            mip_level: 0,
+                            layer: 0,
+                            x: 0,
+                            y: 0,
+                            z: 0,
+                        };
+                        unsafe {
+                            sdl3::sys::gpu::SDL_CopyGPUTextureToTexture(
+                                raw_copy,
+                                &src_loc,
+                                &dst_loc,
+                                sw_w.max(1),
+                                sw_h.max(1),
+                                1,
+                                false,
+                            );
+                        }
+                        if !dl_buf.is_null() {
+                            let src_reg = sdl3::sys::gpu::SDL_GPUTextureRegion {
+                                texture: off_tex.raw(),
+                                mip_level: 0,
+                                layer: 0,
+                                x: 0,
+                                y: 0,
+                                z: 0,
+                                w: sw_w.max(1),
+                                h: sw_h.max(1),
+                                d: 1,
+                            };
+                            let dst_info = sdl3::sys::gpu::SDL_GPUTextureTransferInfo {
+                                transfer_buffer: dl_buf,
+                                offset: 0,
+                                pixels_per_row: sw_w.max(1),
+                                rows_per_layer: sw_h.max(1),
+                            };
+                            unsafe {
+                                sdl3::sys::gpu::SDL_DownloadFromGPUTexture(
+                                    raw_copy, &src_reg, &dst_info,
+                                );
+                            }
+                        }
+                        unsafe {
+                            sdl3::sys::gpu::SDL_EndGPUCopyPass(raw_copy);
+                        }
+                    }
+                    let ts0 = std::time::Instant::now();
+                    let fence = unsafe { sdl3::sys::gpu::SDL_SubmitGPUCommandBufferAndAcquireFence(cmd.raw()) };
+                    let _ = ts0.elapsed().as_micros();
+                    if !fence.is_null() {
+                        unsafe {
+                            sdl3::sys::gpu::SDL_WaitForGPUFences(dev.raw(), true, &fence, 1);
+                            sdl3::sys::gpu::SDL_ReleaseGPUFence(dev.raw(), fence);
+                        }
+                    }
+                    if !dl_buf.is_null() {
+                        let mapped = unsafe {
+                            sdl3::sys::gpu::SDL_MapGPUTransferBuffer(dev.raw(), dl_buf, false)
+                        };
+                        if !mapped.is_null() {
+                            let slice = unsafe {
+                                std::slice::from_raw_parts(mapped as *const u8, byte_len)
+                            };
+                            let is_bgra = matches!(
+                                self.swapchain_format,
+                                SdlTextureFormat::B8g8r8a8Unorm
+                                    | SdlTextureFormat::B8g8r8a8UnormSrgb
+                            );
+                            write_dump_ppm(
+                                &dump_path,
+                                next_frame,
+                                sw_w.max(1),
+                                sw_h.max(1),
+                                slice,
+                                is_bgra,
+                            );
+                            unsafe {
+                                sdl3::sys::gpu::SDL_UnmapGPUTransferBuffer(dev.raw(), dl_buf);
+                            }
+                        }
+                        unsafe {
+                            sdl3::sys::gpu::SDL_ReleaseGPUTransferBuffer(dev.raw(), dl_buf);
+                        }
+                    }
+                    // Already submitted via fence above; skip the default cmd.submit().
+                    drop(off_tex);
+                    // Update frame_count & release transient buffers before returning early.
+                    for call in &draws {
+                        self.buffers.remove(&call.vertex_buffer.0);
+                        if let Some(ib_id) = call.index_buffer {
+                            self.buffers.remove(&ib_id.0);
+                        }
+                    }
+                    self.frame_count = self.frame_count.saturating_add(1);
+                    return;
                 }
             }
 

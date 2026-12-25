@@ -176,3 +176,43 @@ All addresses are guest virtual addresses from `D:\default.xbe`.
 - **`crates/b3-platform-sdl3/src/gpu.rs`**: Added dynamic depth-stencil format negotiation (`D24UnormS8Uint` → `D32FloatS8Uint` → `D32Float` → `D16Unorm`), auto-resized depth-stencil attachment in `SDL_BeginGPURenderPass`, real `depth_test`/`depth_write`/`depth_op` pipeline state, and matching alpha blend factors.
 - **`crates/b3-xbox-d3d8/src/lib.rs` & `shaders.rs`**: Moved `vertex_shaders`, `pixel_shaders`, `vs_constants[192]`, and `ps_constants[16]` onto `D3d8HleState` (with odd handles for programmable shaders), and updated `parse_pixel_shader_def` to read all 8 `D3DPIXELSHADERDEF` combiner stages (`PSAlphaInputs`, `PSRGBInputs`, `PSCombinerCount`, `PSTextureModes`, `PSFinalCombinerInputsABCD/EFG`, `PSAlphaOutputs`, `PSRGBOutputs`).
 - **`crates/b3-xbox-d3d8/src/pushbuffer.rs` & `draw.rs`**: Added `build_fixed_vertex_uniforms` (208-byte `FixedVertexUniforms`, row-major D3D directly matching column-major WGSL layout), `vertex_layout_from_fvf`, and `resolve_bound_textures` (with `D3DFMT_P8` palette support). Wired real transforms, textures, FVF layouts, and active programmable shaders into `DrawVertices`, `DrawIndexedVertices`, `DrawIndexedVerticesUP`, and non-Im2D `DrawVerticesUP`.
+
+## Race Mode XDK 1.0.5849 Bringup Notes
+- **Vertex descriptor / WGSL parity:** `default_vs_wgsl(state, &layout)` in `crates/b3-xbox-d3d8/src/pushbuffer.rs` derives `FixedFuncVertexKey` (`lit`, `has_color`, `num_uv_sets`) strictly from `layout.attributes` instead of raw FVF bits, eliminating Metal `Vertex attribute color(2) is missing from the vertex descriptor` pipeline failures.
+- **Retail D3D8 pushbuffer globals & shims (`bins/burnout3/src/lifted_shims.rs`):**
+  - `0x0035D6A0` / `0x0035D6A4`: inline global pushbuffer cursor/limit synced by `D3DDevice_MakeSpace_inner` (`0x003518E0`).
+  - `0x0034E1B0`: `D3DDevice_SetScissors` (`stdcall(12)`).
+  - `0x0034CAF0`: `D3DDevice_GetDisplayMode` (`stdcall(4)`).
+  - `0x0034CBF0`: `D3DDevice_SetRenderTarget` (`stdcall(8)`).
+  - `0x0034E9A0`: `D3DDevice_SetPixelShaderConstant_xdk` (`stdcall(4)`).
+  - `0x00350000`: `D3DDevice_DrawIndexedVertices`.
+  - `0x003553F0`: `D3DDevice_SetTextureState_TexCoordIndex` (`stdcall(8)`, updates `0x0035D508 + (stage << 7)`).
+  - `0x00355570`: `D3DDevice_SetTextureState_BorderColor` (`stdcall(8)`, updates `0x0035D50C + (stage << 7)`).
+  - `0x003555C0`: `D3DDevice_SetTextureState_ColorKeyColor` (`stdcall(8)`, updates `0x0035D510 + (stage << 7)`).
+  - `0x00355610`: `D3DDevice_SetTextureStageState_NotInline` (`stdcall(12)`).
+  - `0x00358FB0`: `D3DDevice_LazySetState_core` (`stdcall(0)`, clears `D3D__DirtyFlags` `0x0035FB50 &= 0xC000_0070` and skips the 8 raw NV097 hardware state flushers including `0x00358A30` `FlushVertexShaderState`).
+  - `0x0034EDB0`: `D3DDevice_SetStreamSource` (`stdcall(12)`, updates `D3D__Streams[]` at `0x0035D2C0`, 12 bytes/entry: `stride`, `offset`, `pVB`).
+  - `0x0034F8A0`: `D3DDevice_SetVertexShaderConstant1Fast` (fastcall `ecx=reg, edx=pData`, `stdcall(0)`).
+  - `0x0034F8F0`: `D3DDevice_SetVertexShaderConstant4` (fastcall `ecx=reg, edx=pData`, 64 bytes, `stdcall(0)`).
+  - `0x0034F9A0`: `D3DDevice_SetVertexShaderConstantNotInlineFast` (fastcall `ecx=reg, edx=pData`, `[esp+4]=dwords`, `stdcall(4)`).
+- **Retail `D3D__VertexShaderConstants` (`0x0035FDF8`, 192×`vec4<f32>`):**
+  - `c[96]` (`0x60`): light/shadow vector (per-shader slot; SH matrix on some draws)
+  - `c[97]` (`0x61`): normalized key light direction `[-0.5, -0.707, 0.5, 0]`
+  - `c[98]` (`0x62`): ambient light
+  - `c[108]` (`0x6C`): camera eye position
+  - `c[112..115]` (`0x70..0x73`, `0x004D6730`): perspective projection matrix (`near=0.2, far=10000`, `m22=1.00002, m32=-0.20000`, X-forward basis)
+  - `c[116..119]` (`0x74..0x77`): object/world model-view matrix
+- **Garage 3D mesh format (`vs=0x0101EB31`, `stride=28`):** `+0..12` `Float3` pos, `+12..16` packed normal (`NORMPACKED3`), `+16..20` `Unorm8x4` diffuse color, `+20..28` `Float2` `uv0`.
+- **Milestone achieved:** Full-brightness, textured, depth-buffered, perspective-projected 3D garage geometry (`in_ndc=6/6`, `non_black=92.2%`) renders live (`target/g11.png`: garage wall, pillars, ceiling beams, yellow floor trim) via `default_fs_wgsl` (`r0 = t0 * 1.0`) and `proj (c[112..115]) * mv (c[116..119])`.
+- **`D3DVertexShader` object layout (`0x0101EB30`):** `+0x00` `RefCount`, `+0x04` `Flags`, `+0x08` `ProgramOffset`, `+0x0C` `InstructionCount`; `+0x10..+0x110` = 16 attribute slots × 16 bytes (slot 0 pos `0x32` `FLOAT3`, slot 3 normal `0x40` `NORMPACKED3`, slot 9 uv0 `0x22` `FLOAT2` at offset `0x14`). VSH 1.1 microcode follows at `+0x110`.
+- **Movie lag regression fixed (`60×` speedup):** Adding `[profile.dev.package.b3-runtime] opt-level = 3` and `[profile.dev.package.burnout3] opt-level = 2` (`debug-assertions = false, overflow-checks = false`) in `generated/lifted/Cargo.toml` dropped `XMV_GetNextFrame` from `19–43 ms` (`3.2–11.1 FPS`) to **`0.45–0.73 ms` avg (`120.0 FPS` locked, `16s` for 1,450 frames)**.
+- **Global camera matrices decoded (`target/g15_draw4000.txt`):**
+  - `0x004D6670` (64B): `View` matrix (row-major; `r0=[0,0,1,0], r1=[0,1,0,0], r2=[-1,0,0,0], r3=[0,-0.81170,0,1]`).
+  - `0x004D66B0` (64B): `Proj` matrix (row-major; 90° FOV 1:1 aspect, `near=0.2, far=10000`).
+  - `0x004D66F0` (64B): `View * Proj` (row-major; multiplied in `b3-lifted-00/src/mod_012.rs:1340`).
+  - `0x004D6730` (64B): `transpose(View * Proj)` (uploaded to `c[112..115]` for NV2A `dp4`).
+  - Note: `0x004D6670..0x004D6730` stays fixed at eye `(0, 0.81170, 0)` facing `+X` (looks like a 90° FOV 1:1 reflection/shadow/track-space camera), while `c[108]` holds the real garage camera eye `[-0.51872, 1.14547, 7.54243]`. Next: locate the main garage `RwCamera` `View * Proj` (check `0x004D6500..0x004D6670` or `0x004D6770+` and `b3-lifted-07`/`08` before `DrawIndexedVertices`).
+
+
+
+

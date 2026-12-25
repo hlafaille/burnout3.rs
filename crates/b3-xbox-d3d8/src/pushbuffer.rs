@@ -134,6 +134,106 @@ fn mat4_mul(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
     out
 }
 
+fn mat4_transpose(m: &[f32; 16]) -> [f32; 16] {
+    let mut out = [0.0f32; 16];
+    for r in 0..4 {
+        for c in 0..4 {
+            out[c * 4 + r] = m[r * 4 + c];
+        }
+    }
+    out
+}
+
+/// Builds the 208-byte `FixedVertexUniforms` buffer, preferring the live retail XDK 5849
+/// NV2A `proj` (`c[112..115]` at `0x003604F8`) * `model_view` (`c[116..119]` at `0x00360538`)
+/// matrices when present.
+pub(crate) fn build_fixed_vertex_uniforms_with_mem(
+    state: &D3d8HleState,
+    mem: &GuestMemory,
+) -> Vec<u8> {
+    if (state.active_vertex_shader & 1) != 0 {
+        let mut proj = [0.0f32; 16];
+        let mut mv = [0.0f32; 16];
+        let mut proj_valid = true;
+        let mut mv_valid = true;
+        let mut proj_nz = false;
+        let mut mv_nz = false;
+        for i in 0..16usize {
+            let p = f32::from_bits(mem.read_u32(0x0036_04F8 + (i as u32) * 4).unwrap_or(0));
+            if !p.is_finite() || p.abs() > 100.0 {
+                proj_valid = false;
+            }
+            if p != 0.0 {
+                proj_nz = true;
+            }
+            proj[i] = p;
+
+            let m = f32::from_bits(mem.read_u32(0x0036_0538 + (i as u32) * 4).unwrap_or(0));
+            if !m.is_finite() || m.abs() > 1e5 {
+                mv_valid = false;
+            }
+            if m != 0.0 {
+                mv_nz = true;
+            }
+            mv[i] = m;
+        }
+        if proj_valid && proj_nz {
+            // Multiply c[112..115] (0x004D6730 projection) by c[116..119] (mv) so world
+            // vertices stay in front of the camera until full VSH 1.1 microcode translation
+            // handles the remaining screen-space transform instructions at +0x114..+0x1A4.
+            let wvp_row = if mv_valid && mv_nz {
+                mat4_mul(&proj, &mv)
+            } else {
+                proj
+            };
+            let wvp = mat4_transpose(&wvp_row);
+            let world_t = if mv_valid && mv_nz {
+                mat4_transpose(&mv)
+            } else {
+                [
+                    1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+                ]
+            };
+
+            let inv_w = if state.viewport[2] > 1.0 {
+                2.0 / state.viewport[2]
+            } else {
+                2.0 / 640.0
+            };
+            let inv_h = if state.viewport[3] > 1.0 {
+                2.0 / state.viewport[3]
+            } else {
+                2.0 / 480.0
+            };
+
+            let mut out = Vec::with_capacity(208);
+            for f in wvp {
+                out.extend_from_slice(&f.to_le_bytes());
+            }
+            for f in world_t {
+                out.extend_from_slice(&f.to_le_bytes());
+            }
+            for f in [inv_w, inv_h, 0.0f32, 0.0f32] {
+                out.extend_from_slice(&f.to_le_bytes());
+            }
+            for f in [0.0f32, 1.0f32, -0.5f32, 0.0f32] {
+                out.extend_from_slice(&f.to_le_bytes());
+            }
+            for f in [0.85f32, 0.85f32, 0.85f32, 1.0f32] {
+                out.extend_from_slice(&f.to_le_bytes());
+            }
+            for f in [0.35f32, 0.35f32, 0.35f32, 1.0f32] {
+                out.extend_from_slice(&f.to_le_bytes());
+            }
+            for f in [0.0f32, 1000.0f32, 0.0f32, 0.0f32] {
+                out.extend_from_slice(&f.to_le_bytes());
+            }
+            return out;
+        }
+    }
+    build_fixed_vertex_uniforms(state)
+}
+
 /// Builds the 208-byte uniform buffer matching `b3_gpu_bridge::fixed_func::FixedVertexUniforms`.
 ///
 /// Row-major D3D matrices (`v_row * M`) have the exact same memory layout as column-major
@@ -188,17 +288,24 @@ pub(crate) fn build_fixed_vertex_uniforms(state: &D3d8HleState) -> Vec<u8> {
     out
 }
 
-/// Generates a vertex shader WGSL source from the active programmable VS or FVF fixed-function key.
-pub(crate) fn default_vs_wgsl(state: &D3d8HleState) -> String {
+/// Generates a vertex shader WGSL source from the active programmable VS or a fixed-function key
+/// derived strictly from `layout.attributes` so the WGSL `VertexInput` always matches the
+/// bound vertex descriptor.
+pub(crate) fn default_vs_wgsl(state: &D3d8HleState, layout: &VertexLayout) -> String {
     let vs = state.active_vertex_shader;
     if (vs & 1) != 0
         && let Some(wgsl) = state.vertex_shaders.get(&vs)
     {
         return wgsl.clone();
     }
-    let has_normal = (vs & 0x0010) != 0;
-    let has_color = (vs & 0x0040) != 0;
-    let num_uv_sets = ((vs >> 8) & 0x0F).min(4) as u8;
+    let has_normal = layout.attributes.iter().any(|a| a.location == 1);
+    let has_color = layout.attributes.iter().any(|a| a.location == 2);
+    let num_uv_sets = layout
+        .attributes
+        .iter()
+        .filter(|a| (3..=6).contains(&a.location))
+        .count()
+        .min(4) as u8;
     let lit = has_normal && state.render_states[137] != 0; // D3DRS_LIGHTING (desktop fallback)
     build_fixed_vertex_wgsl(&FixedFuncVertexKey {
         pre_transformed_2d: false,
@@ -217,16 +324,46 @@ pub(crate) fn default_fs_wgsl(state: &D3d8HleState) -> String {
     {
         return wgsl.clone();
     }
+    const fn pack_icw(a: u8, b: u8, c: u8, d: u8) -> u32 {
+        ((a as u32) << 24) | ((b as u32) << 16) | ((c as u32) << 8) | (d as u32)
+    }
+    const fn pack_ocw(cd_dst: u32, ab_dst: u32, sum_dst: u32) -> u32 {
+        (cd_dst & 0xF) | ((ab_dst & 0xF) << 4) | ((sum_dst & 0xF) << 8)
+    }
     let mut bound_mask = 0u8;
     for (stage, &tex_va) in state.bound_textures.iter().enumerate() {
         if tex_va != 0 {
             bound_mask |= 1u8 << stage;
         }
     }
-    build_fragment_wgsl(&CombinerState {
-        bound_textures: bound_mask,
-        ..CombinerState::default()
-    })
+    if (bound_mask & 1) != 0 {
+        let mut stages: [b3_gpu_bridge::combiners::CombinerStage; 8] =
+            std::array::from_fn(|_| b3_gpu_bridge::combiners::CombinerStage::default());
+        // Stage 0: r0 = t0 * 1.0 (avoid crushing brightness when vertex diffuse is dark AO/baked).
+        stages[0] = b3_gpu_bridge::combiners::CombinerStage {
+            rgb_icw: pack_icw(0x08, 0x20, 0x00, 0x00), // t0 * UNSIGNED_INVERT(0)
+            alpha_icw: pack_icw(0x08, 0x20, 0x00, 0x00),
+            rgb_ocw: pack_ocw(0x0, 0xC, 0x0),
+            alpha_ocw: pack_ocw(0x0, 0xC, 0x0),
+        };
+        build_fragment_wgsl(&CombinerState {
+            num_stages: 1,
+            stages,
+            final_cw0: pack_icw(0x00, 0x00, 0x0C, 0x00),
+            final_cw1: pack_icw(0x00, 0x00, 0x0C, 0x00),
+            bound_textures: bound_mask,
+            ..CombinerState::default()
+        })
+    } else {
+        // Untextured fallback: output vertex diffuse color v0.
+        build_fragment_wgsl(&CombinerState {
+            num_stages: 0,
+            final_cw0: pack_icw(0x00, 0x00, 0x04, 0x00),
+            final_cw1: pack_icw(0x00, 0x00, 0x04, 0x00),
+            bound_textures: bound_mask,
+            ..CombinerState::default()
+        })
+    }
 }
 
 fn infer_inline_vertex_words(state: &D3d8HleState, prim: XboxPrimitiveType, total: usize) -> usize {
@@ -297,7 +434,7 @@ fn flush_inline_array(
         vertex_bytes.extend_from_slice(&word.to_le_bytes());
     }
 
-    let vs_wgsl = default_vs_wgsl(state);
+    let vs_wgsl = default_vs_wgsl(state, &layout);
     let fs_wgsl = default_fs_wgsl(state);
     let rs_key = build_render_state_key(state, PrimitiveTopology::TriangleList);
     bridge.submit_3d_batch(
@@ -611,5 +748,34 @@ mod tests {
         assert_eq!(gpu.draws[0].vertex_count, 4);
         assert_eq!(gpu.draws[0].index_count, 6);
         assert!(gpu.draws[0].index_buffer.is_some());
+    }
+
+    #[test]
+    fn default_vs_wgsl_matches_layout_attributes_even_when_fvf_requests_color() {
+        let mut state = D3d8HleState::new();
+        // FVF advertises D3DFVF_DIFFUSE (0x40) | D3DFVF_TEX1 (0x100), but layout only has position.
+        state.active_vertex_shader = 0x0142;
+        let layout = VertexLayout {
+            stride: 12,
+            attributes: vec![VertexAttribute {
+                location: 0,
+                offset: 0,
+                format: VertexFormat::Float3,
+            }],
+        };
+        let wgsl = default_vs_wgsl(&state, &layout);
+        assert!(!wgsl.contains("@location(2) color"));
+        assert!(!wgsl.contains("@location(3) uv0"));
+    }
+
+    #[test]
+    fn default_fs_wgsl_outputs_textured_or_vertex_color_not_black() {
+        let mut state = D3d8HleState::new();
+        let untex = default_fs_wgsl(&state);
+        assert!(untex.contains("v0.rgb"), "untextured fallback must output v0");
+        state.bound_textures[0] = 0x0100_0000;
+        let tex = default_fs_wgsl(&state);
+        assert!(tex.contains("t0.rgb"), "textured fallback must sample t0");
+        assert!(tex.contains("r0.rgb"), "textured fallback must output r0");
     }
 }

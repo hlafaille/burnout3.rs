@@ -16,9 +16,22 @@ pub const MAX_FUNCS_PER_MODULE: usize = 64;
 /// Default number of lifted shard crates in the generated workspace.
 pub const DEFAULT_SHARD_COUNT: usize = 32;
 
+/// Inclusive virtual-address range of the retail XDK 1.0.5849 XMV/WMV2 decoder
+/// extracted into its own `opt-level = 3` crate (`b3-lifted-xmv`).
+pub const XMV_VA_START: u32 = 0x002C_BF30;
+pub const XMV_VA_END: u32 = 0x002D_3B3C;
+
+/// `XMVDecoder_GetNextFrame` VA inside `b3-lifted-xmv`.
+const XMV_GET_NEXT_FRAME_VA: u32 = 0x002C_CB1C;
+
+/// `ConvertYUVToSurface` VA inside `b3-lifted-xmv`.
+const XMV_CONVERT_YUV_VA: u32 = 0x002C_DC6D;
+
 /// Emits a standalone Cargo workspace under `out_dir` containing `shard_count`
-/// lifted crates (`b3-lifted-00`, `b3-lifted-01`, ..., hex formatted) and an
-/// aggregator crate `b3-lifted-index` exposing `register_all(&mut DispatchTable)`.
+/// lifted crates (`b3-lifted-00`, `b3-lifted-01`, ..., hex formatted), an
+/// aggregator crate `b3-lifted-index` exposing `register_all(&mut DispatchTable)`,
+/// an `opt-level = 3` XMV decoder crate `b3-lifted-xmv`, and a thin runner
+/// crate `b3-lifted-runner` delegating to `burnout3::lifted_shims::run_lifted_cli`.
 ///
 /// Functions are sorted by `entry_va`, partitioned evenly across the shards,
 /// and split internally into submodules of at most [`MAX_FUNCS_PER_MODULE`]
@@ -39,8 +52,9 @@ pub fn emit_sharded_workspace(
     let mut sorted: Vec<&DiscoveredFunction> = funcs.iter().collect();
     sorted.sort_by_key(|f| f.entry_va);
 
-    let b3_runtime_path = resolve_b3_runtime_path();
-    let b3_runtime_toml = format_toml_path(&b3_runtime_path);
+    let b3_runtime_toml = workspace_crate_toml_path(out_dir, "crates/b3-runtime");
+    let burnout3_toml =
+        workspace_crate_toml_path(&out_dir.join("b3-lifted-runner"), "bins/burnout3");
 
     let total = sorted.len();
     let base = total / shard_count;
@@ -59,18 +73,48 @@ pub fn emit_sharded_workspace(
         shard_names.push(crate_name);
     }
 
+    let xmv_funcs: Vec<&DiscoveredFunction> = sorted
+        .iter()
+        .copied()
+        .filter(|f| (XMV_VA_START..=XMV_VA_END).contains(&f.entry_va))
+        .collect();
+    let (xmv_get_next_frame, xmv_convert_yuv) = emit_xmv_crate(out_dir, xbe, &xmv_funcs)?;
+
     emit_index_crate(out_dir, &shard_names)?;
+    emit_runner_crate(
+        out_dir,
+        &burnout3_toml,
+        xmv_get_next_frame.as_deref(),
+        xmv_convert_yuv.as_deref(),
+    )?;
     emit_workspace_cargo_toml(out_dir, &shard_names, &b3_runtime_toml)?;
 
     Ok(())
 }
 
-fn resolve_b3_runtime_path() -> PathBuf {
+fn resolve_workspace_root() -> PathBuf {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    if let Some(crates_dir) = manifest_dir.parent() {
-        return crates_dir.join("b3-runtime");
+    if let Some(crates_dir) = manifest_dir.parent()
+        && let Some(root) = crates_dir.parent()
+    {
+        return root.to_path_buf();
     }
-    PathBuf::from("crates/b3-runtime")
+    PathBuf::from(".")
+}
+
+fn workspace_crate_toml_path(out_dir: &Path, rel_from_root: &str) -> String {
+    let root = resolve_workspace_root();
+    if let Ok(rel_out) = out_dir.strip_prefix(&root) {
+        let depth = rel_out.components().count();
+        if depth > 0 {
+            let mut prefix = String::new();
+            for _ in 0..depth {
+                prefix.push_str("../");
+            }
+            return format!("{prefix}{rel_from_root}");
+        }
+    }
+    format_toml_path(&root.join(rel_from_root))
 }
 
 fn format_toml_path(path: &Path) -> String {
@@ -243,6 +287,161 @@ fn emit_index_crate(out_dir: &Path, shard_names: &[String]) -> Result<(), Recomp
     Ok(())
 }
 
+fn emit_xmv_crate(
+    out_dir: &Path,
+    xbe: &XbeImage,
+    funcs: &[&DiscoveredFunction],
+) -> Result<(Option<String>, Option<String>), RecompError> {
+    let xmv_dir = out_dir.join("b3-lifted-xmv");
+    let src_dir = xmv_dir.join("src");
+    fs::create_dir_all(&src_dir)
+        .map_err(|e| RecompError(format!("failed to create {}: {e}", src_dir.display())))?;
+
+    let mut cargo = String::new();
+    let _ = writeln!(cargo, "[package]");
+    let _ = writeln!(cargo, "name = \"b3-lifted-xmv\"");
+    let _ = writeln!(cargo, "version = \"0.1.0\"");
+    let _ = writeln!(cargo, "edition = \"2024\"");
+    let _ = writeln!(cargo);
+    let _ = writeln!(cargo, "[dependencies]");
+    let _ = writeln!(cargo, "b3-runtime = {{ workspace = true }}");
+    write_if_changed(&xmv_dir.join("Cargo.toml"), &cargo)?;
+
+    let mut lib_rs = String::new();
+    let _ = writeln!(
+        lib_rs,
+        "//! Auto-generated `opt-level = 3` lifted XMV/WMV2 decoder crate."
+    );
+    let _ = writeln!(lib_rs);
+
+    let mut mod_decls = String::new();
+    let mut reg_calls = String::new();
+    let mut get_next_frame_path = None;
+    let mut convert_yuv_path = None;
+
+    for (mod_idx, chunk) in funcs.chunks(MAX_FUNCS_PER_MODULE).enumerate() {
+        let mod_name = format!("mod_{mod_idx:03}");
+        let _ = writeln!(mod_decls, "pub mod {mod_name};");
+
+        let mut mod_src = String::new();
+        let _ = writeln!(
+            mod_src,
+            "#![allow(unused_variables, unused_mut, unused_assignments, unused_parens, unused_imports, unreachable_code, unreachable_patterns, dead_code, non_snake_case)]"
+        );
+        let _ = writeln!(mod_src);
+        let _ = writeln!(mod_src, "use b3_runtime::CpuContext;");
+        let _ = writeln!(mod_src, "use b3_runtime::DispatchTable;");
+        let _ = writeln!(mod_src, "use b3_runtime::ExecTrap;");
+        let _ = writeln!(mod_src, "use b3_runtime::GuestMemory;");
+        let _ = writeln!(mod_src);
+
+        for func in chunk {
+            let code_bytes = extract_func_code(xbe, func)?;
+            let lifted = lift_function_to_rust(func, code_bytes)?;
+            let _ = writeln!(mod_src, "{lifted}");
+            let va = func.entry_va;
+            let fn_path = format!("{mod_name}::sub_{va:08X}");
+            let _ = writeln!(reg_calls, "    table.register_recompiled({va:#010X}, {fn_path});");
+            if va == XMV_GET_NEXT_FRAME_VA {
+                get_next_frame_path = Some(format!("b3_lifted_xmv::{fn_path}"));
+            } else if va == XMV_CONVERT_YUV_VA {
+                convert_yuv_path = Some(format!("b3_lifted_xmv::{fn_path}"));
+            }
+        }
+
+        write_if_changed(&src_dir.join(format!("{mod_name}.rs")), &mod_src)?;
+    }
+
+    if !mod_decls.is_empty() {
+        lib_rs.push_str(&mod_decls);
+        let _ = writeln!(lib_rs);
+    }
+
+    let _ = writeln!(lib_rs, "use b3_runtime::DispatchTable;");
+    let _ = writeln!(lib_rs);
+    let _ = writeln!(
+        lib_rs,
+        "/// Registers all lifted XMV/WMV2 decoder functions."
+    );
+    if reg_calls.is_empty() {
+        let _ = writeln!(lib_rs, "pub fn register_xmv(_table: &mut DispatchTable) {{}}");
+    } else {
+        let _ = writeln!(lib_rs, "pub fn register_xmv(table: &mut DispatchTable) {{");
+        lib_rs.push_str(&reg_calls);
+        let _ = writeln!(lib_rs, "}}");
+    }
+
+    write_if_changed(&src_dir.join("lib.rs"), &lib_rs)?;
+
+    Ok((get_next_frame_path, convert_yuv_path))
+}
+
+fn emit_runner_crate(
+    out_dir: &Path,
+    burnout3_toml: &str,
+    xmv_get_next_frame: Option<&str>,
+    xmv_convert_yuv: Option<&str>,
+) -> Result<(), RecompError> {
+    let runner_dir = out_dir.join("b3-lifted-runner");
+    let src_dir = runner_dir.join("src");
+    fs::create_dir_all(&src_dir)
+        .map_err(|e| RecompError(format!("failed to create {}: {e}", src_dir.display())))?;
+
+    let mut cargo = String::new();
+    let _ = writeln!(cargo, "[package]");
+    let _ = writeln!(cargo, "name = \"b3-lifted-runner\"");
+    let _ = writeln!(cargo, "version = \"0.1.0\"");
+    let _ = writeln!(cargo, "edition = \"2024\"");
+    let _ = writeln!(cargo);
+    let _ = writeln!(cargo, "[dependencies]");
+    let _ = writeln!(cargo, "b3-lifted-index = {{ path = \"../b3-lifted-index\" }}");
+    let _ = writeln!(cargo, "b3-lifted-xmv = {{ path = \"../b3-lifted-xmv\" }}");
+    let _ = writeln!(cargo, "burnout3 = {{ path = \"{burnout3_toml}\" }}");
+    write_if_changed(&runner_dir.join("Cargo.toml"), &cargo)?;
+
+    let gnf_expr = xmv_get_next_frame
+        .map(|p| format!("Some({p})"))
+        .unwrap_or_else(|| "None".to_string());
+    let yuv_expr = xmv_convert_yuv
+        .map(|p| format!("Some({p})"))
+        .unwrap_or_else(|| "None".to_string());
+
+    let mut main_rs = String::new();
+    let _ = writeln!(
+        main_rs,
+        "//! Auto-generated thin runner binary. Do not add bringup shims here;"
+    );
+    let _ = writeln!(
+        main_rs,
+        "//! edit `bins/burnout3/src/lifted_shims.rs` or `crates/` instead."
+    );
+    let _ = writeln!(main_rs);
+    let _ = writeln!(main_rs, "use std::process::ExitCode;");
+    let _ = writeln!(main_rs);
+    let _ = writeln!(
+        main_rs,
+        "use burnout3::lifted_shims::{{LiftedEntrypoints, run_lifted_cli}};"
+    );
+    let _ = writeln!(main_rs);
+    let _ = writeln!(main_rs, "fn main() -> ExitCode {{");
+    let _ = writeln!(main_rs, "    run_lifted_cli(LiftedEntrypoints {{");
+    let _ = writeln!(
+        main_rs,
+        "        register_all: b3_lifted_index::register_all,"
+    );
+    let _ = writeln!(
+        main_rs,
+        "        register_xmv: b3_lifted_xmv::register_xmv,"
+    );
+    let _ = writeln!(main_rs, "        xmv_get_next_frame: {gnf_expr},");
+    let _ = writeln!(main_rs, "        xmv_convert_yuv_fallback: {yuv_expr},");
+    let _ = writeln!(main_rs, "    }})");
+    let _ = writeln!(main_rs, "}}");
+    write_if_changed(&src_dir.join("main.rs"), &main_rs)?;
+
+    Ok(())
+}
+
 fn emit_workspace_cargo_toml(
     out_dir: &Path,
     shard_names: &[String],
@@ -256,6 +455,8 @@ fn emit_workspace_cargo_toml(
         let _ = writeln!(cargo, "    \"{name}\",");
     }
     let _ = writeln!(cargo, "    \"b3-lifted-index\",");
+    let _ = writeln!(cargo, "    \"b3-lifted-xmv\",");
+    let _ = writeln!(cargo, "    \"b3-lifted-runner\",");
     let _ = writeln!(cargo, "]");
     let _ = writeln!(cargo);
     let _ = writeln!(cargo, "[workspace.dependencies]");
@@ -266,9 +467,27 @@ fn emit_workspace_cargo_toml(
     for name in shard_names {
         let _ = writeln!(cargo, "[profile.dev.package.{name}]");
         let _ = writeln!(cargo, "debug = 0");
+        if name == "b3-lifted-1d" {
+            let _ = writeln!(cargo, "debug-assertions = false");
+            let _ = writeln!(cargo, "overflow-checks = false");
+        }
     }
     let _ = writeln!(cargo, "[profile.dev.package.b3-lifted-index]");
     let _ = writeln!(cargo, "debug = 0");
+    let _ = writeln!(cargo, "[profile.dev.package.b3-lifted-xmv]");
+    let _ = writeln!(cargo, "debug = 0");
+    let _ = writeln!(cargo, "opt-level = 3");
+    let _ = writeln!(cargo, "debug-assertions = false");
+    let _ = writeln!(cargo, "overflow-checks = false");
+    let _ = writeln!(cargo, "[profile.dev.package.b3-gpu-bridge]");
+    let _ = writeln!(cargo, "debug = 0");
+    let _ = writeln!(cargo, "opt-level = 3");
+    let _ = writeln!(cargo, "debug-assertions = false");
+    let _ = writeln!(cargo, "overflow-checks = false");
+    let _ = writeln!(cargo, "[profile.dev.package.b3-lifted-runner]");
+    let _ = writeln!(cargo, "opt-level = 2");
+    let _ = writeln!(cargo, "debug-assertions = false");
+    let _ = writeln!(cargo, "overflow-checks = false");
 
     write_if_changed(&out_dir.join("Cargo.toml"), &cargo)?;
 
@@ -379,10 +598,25 @@ mod tests {
         assert!(root_cargo.contains("\"b3-lifted-00\""));
         assert!(root_cargo.contains("\"b3-lifted-01\""));
         assert!(root_cargo.contains("\"b3-lifted-index\""));
+        assert!(root_cargo.contains("\"b3-lifted-xmv\""));
+        assert!(root_cargo.contains("\"b3-lifted-runner\""));
         assert!(root_cargo.contains("b3-runtime"));
         assert!(root_cargo.contains("[profile.dev.package.b3-lifted-00]\ndebug = 0"));
         assert!(root_cargo.contains("[profile.dev.package.b3-lifted-01]\ndebug = 0"));
         assert!(root_cargo.contains("[profile.dev.package.b3-lifted-index]\ndebug = 0"));
+        assert!(root_cargo.contains("[profile.dev.package.b3-lifted-xmv]\ndebug = 0\nopt-level = 3"));
+        assert!(root_cargo.contains("[profile.dev.package.b3-lifted-runner]\nopt-level = 2"));
+
+        assert!(out_dir.join("b3-lifted-xmv/Cargo.toml").is_file());
+        let xmv_lib = fs::read_to_string(out_dir.join("b3-lifted-xmv/src/lib.rs")).unwrap();
+        assert!(xmv_lib.contains("pub fn register_xmv("));
+
+        let runner_cargo = fs::read_to_string(out_dir.join("b3-lifted-runner/Cargo.toml")).unwrap();
+        assert!(runner_cargo.contains("burnout3 = { path = "));
+        assert!(runner_cargo.contains("b3-lifted-index = { path = \"../b3-lifted-index\" }"));
+        assert!(runner_cargo.contains("b3-lifted-xmv = { path = \"../b3-lifted-xmv\" }"));
+        let runner_main = fs::read_to_string(out_dir.join("b3-lifted-runner/src/main.rs")).unwrap();
+        assert!(runner_main.contains("run_lifted_cli(LiftedEntrypoints"));
 
         // 130 functions across 2 shards = 65 functions per shard -> 2 submodules (64 + 1).
         for shard_name in ["b3-lifted-00", "b3-lifted-01"] {

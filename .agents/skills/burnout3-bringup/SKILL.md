@@ -35,8 +35,19 @@ Read [docs/RE_NOTES.md](../../../docs/RE_NOTES.md) for the live retail `default.
   ```sh
   generated/lifted/target/debug/b3-lifted-runner --iso "Burnout 3 - Takedown.iso" --manifest generated/symbols/manifest.toml --headless --stop-on-trap
   ```
+- **Fresh clone / one-command boot:**
+  ```sh
+  ./run.sh "Burnout 3 - Takedown.iso"
+  ```
+  Automatically runs `cargo xtask codegen --iso <iso>` if `generated/` is missing, builds `b3-lifted-runner` if needed, and launches it. Pass `--codegen` or `--build` to force either step.
 - **After running `cargo xtask codegen`:**
-  Re-add `"b3-lifted-runner",` to `generated/lifted/Cargo.toml` if it is missing from the workspace members list. `shard_gen.rs` uses `write_if_changed` and sets `debug = 0` per generated shard package so only changed shards recompile.
+  `shard_gen.rs` emits `b3-lifted-00..1f`, `b3-lifted-index`, `b3-lifted-xmv` (`opt-level = 3`), and the thin `b3-lifted-runner` glue crate with relative paths when writing to `generated/lifted/`. It uses `write_if_changed` and sets `debug = 0` per generated shard package so only changed shards recompile. No manual edits to `generated/lifted/Cargo.toml` are needed.
+
+## What Not To Do
+- **Do NOT put handwritten shims, overrides, or CLI logic in `generated/lifted/b3-lifted-runner/src/main.rs`.** It is gitignored and overwritten by `cargo xtask codegen`. Put bringup overrides in `bins/burnout3/src/lifted_shims.rs` or the appropriate `crates/` crate.
+- **Do NOT manually edit `generated/lifted/Cargo.toml` or create sidecar crates inside `generated/lifted/`.** `b3-lifted-index`, `b3-lifted-xmv`, and `b3-lifted-runner` must all be emitted by `crates/b3-recomp/src/shard_gen.rs`.
+- **Do NOT hardcode absolute repo paths** (e.g. `/Users/...`) in generated `Cargo.toml` files; `shard_gen.rs` emits relative paths (`../../crates/...`, `../../bins/...`) when generating into `generated/lifted/`.
+- **Do NOT assume a user has anything inside `generated/` after cloning.** A fresh clone + the user's own ISO must work end-to-end via `./run.sh <iso>` (or `cargo xtask codegen --iso <iso>`).
 
 ## Trap Debugging Playbook
 1. Check both `TRAP BACKTRACE (...)` (last 20 calls from thread-local ring) and whether the trap came from a background thread (`THREAD TRAP (start=..., ctx1=...)`).
@@ -46,7 +57,34 @@ Read [docs/RE_NOTES.md](../../../docs/RE_NOTES.md) for the live retail `default.
    ```
 3. Verify the exact ABI (`stack_bytes`) by reading the function's epilogue (`ctx.esp = ctx.esp.wrapping_add(N); return Ok(());`) before registering a shim.
 4. For complex functions or jump tables skipped by CFG discovery, Ghidra headless is installed at `/Users/hunterlafaille/ghidra/ghidra_12.2_PUBLIC/support/analyzeHeadless`.
-5. Keep handwritten crate fixes in `crates/` (with unit tests) and mirror temporary bringup bindings in `generated/lifted/b3-lifted-runner/src/main.rs` until verified.
+5. Keep handwritten crate fixes in `crates/` (with unit tests) and any temporary retail bringup overrides in `bins/burnout3/src/lifted_shims.rs` — never in `generated/lifted/b3-lifted-runner/src/main.rs`.
+
+## Self-Driving 3D & UI Debug Harness (Zero Manual Ping-Pong)
+All four controls are 100% pure Rust, OS-agnostic, and zero-overhead when unset:
+
+- **`B3_INPUT_SCRIPT="f450:start,f600:a:12,f750:down:6"`** (`crates/b3-xbox-xpp/src/lib.rs`)
+  - Frame-triggered virtual Xbox gamepad input merged OR-style with real controllers.
+  - Format: comma-separated `f<start_frame>:<button>[:<duration_frames>]` (default duration `10` frames).
+  - Buttons: `up`, `down`, `left`, `right`, `start`, `back`, `lthumb`, `rthumb`, `a`, `b`, `x`, `y`, `white`/`lb`, `black`/`rb`, `lt`, `rt`.
+  - Forces port 0 connected even when no physical controller is attached.
+- **`B3_DUMP_FRAME=<frame>:<path.ppm>`** (`crates/b3-platform-sdl3/src/gpu.rs`)
+  - On frame `<frame>`, renders into an offscreen target, copies to the swapchain, downloads via `SDL_DownloadFromGPUTexture`, writes a binary `P6` PPM, and prints:
+    `DUMP_FRAME f=<n> path=<path> size=<w>x<h> non_black=<pct>% mean_rgb=(r,g,b)`.
+  - Convert to PNG with `sips -s format png <path.ppm> --out <path.png>` on macOS (or open directly) and inspect with `read_file`.
+- **`B3_DUMP_3D=<draw_idx>:<path.txt>`** (`crates/b3-xbox-d3d8/src/draw.rs`)
+  - On `DrawIndexedVertices` call `<draw_idx>`, writes: render states, bound textures, non-zero `D3D__VertexShaderConstants` (`0x0035FDF8`), uploaded WGSL `wvp` matrix, first 6 vertices with **CPU-transformed clip/NDC coordinates** (`IN_NDC` vs `CLIPPED`), first 12 indices, and generated `vs_wgsl`/`fs_wgsl`.
+  - Prints `DUMP_3D draw=<n> path=<path> in_ndc=<k>/<m>`.
+- **`--exit-after-frame <N>`** (or **`B3_EXIT_AFTER_FRAME=<N>`**, `bins/burnout3/src/lifted_shims.rs`)
+  - Exits cleanly with status `0` right after presenting frame `N`.
+
+Example unattended garage debug run:
+```sh
+B3_INPUT_SCRIPT="f400:start,f650:a,f800:a" \
+B3_DUMP_FRAME=1150:target/debug_garage.ppm \
+B3_DUMP_3D=500:target/debug_draw500.txt \
+B3_EXIT_AFTER_FRAME=1160 \
+./run.sh > target/debug_run.log 2>&1
+```
 
 ## Known Pitfalls Already Solved
 - **Dispatch registration order:** `register_offline_network_stubs` and `dispatch.bind_manifest` must run **before** `register_lifted` in `bins/burnout3/src/boot.rs` so manifest stubs do not clobber verified overrides.

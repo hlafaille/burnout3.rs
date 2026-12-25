@@ -1,9 +1,118 @@
 //! `b3-xbox-xpp` — Xbox gamepad input (XPP / XInput) HLE surface.
 
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use b3_platform::{GamepadState, InputSource};
 use b3_runtime::{Abi, DispatchTable, GuestMemory, NativeShimFn, read_stack_arg, return_with_abi};
+
+static VIRTUAL_FRAME: AtomicU64 = AtomicU64::new(0);
+
+/// Advances the virtual frame counter used by `B3_INPUT_SCRIPT`.
+pub fn set_virtual_frame(frame: u64) {
+    VIRTUAL_FRAME.store(frame, Ordering::Relaxed);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScriptButton {
+    Digital(u16),
+    Analog(usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ScriptEvent {
+    start_frame: u64,
+    end_frame: u64,
+    button: ScriptButton,
+}
+
+fn parse_button(name: &str) -> Option<ScriptButton> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "up" | "dpad_up" => Some(ScriptButton::Digital(XINPUT_GAMEPAD_DPAD_UP)),
+        "down" | "dpad_down" => Some(ScriptButton::Digital(XINPUT_GAMEPAD_DPAD_DOWN)),
+        "left" | "dpad_left" => Some(ScriptButton::Digital(XINPUT_GAMEPAD_DPAD_LEFT)),
+        "right" | "dpad_right" => Some(ScriptButton::Digital(XINPUT_GAMEPAD_DPAD_RIGHT)),
+        "start" => Some(ScriptButton::Digital(XINPUT_GAMEPAD_START)),
+        "back" => Some(ScriptButton::Digital(XINPUT_GAMEPAD_BACK)),
+        "lthumb" => Some(ScriptButton::Digital(XINPUT_GAMEPAD_LEFT_THUMB)),
+        "rthumb" => Some(ScriptButton::Digital(XINPUT_GAMEPAD_RIGHT_THUMB)),
+        "a" => Some(ScriptButton::Analog(XINPUT_GAMEPAD_A)),
+        "b" => Some(ScriptButton::Analog(XINPUT_GAMEPAD_B)),
+        "x" => Some(ScriptButton::Analog(XINPUT_GAMEPAD_X)),
+        "y" => Some(ScriptButton::Analog(XINPUT_GAMEPAD_Y)),
+        "black" | "rb" => Some(ScriptButton::Analog(XINPUT_GAMEPAD_BLACK)),
+        "white" | "lb" => Some(ScriptButton::Analog(XINPUT_GAMEPAD_WHITE)),
+        "lt" => Some(ScriptButton::Analog(XINPUT_GAMEPAD_LEFT_TRIGGER)),
+        "rt" => Some(ScriptButton::Analog(XINPUT_GAMEPAD_RIGHT_TRIGGER)),
+        _ => None,
+    }
+}
+
+/// Parses `B3_INPUT_SCRIPT`, e.g. `"f450:start,f600:a:12,f750:down:6"`.
+fn parse_input_script(spec: &str) -> Vec<ScriptEvent> {
+    let mut events = Vec::new();
+    for item in spec.split(',') {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.split(':');
+        let Some(frame_str) = parts.next() else {
+            continue;
+        };
+        let Some(btn_str) = parts.next() else {
+            continue;
+        };
+        let Ok(start_frame) = frame_str
+            .trim()
+            .trim_start_matches(['f', 'F'])
+            .parse::<u64>()
+        else {
+            continue;
+        };
+        let Some(button) = parse_button(btn_str) else {
+            continue;
+        };
+        let dur = parts
+            .next()
+            .and_then(|d| d.trim().parse::<u64>().ok())
+            .unwrap_or(10)
+            .max(1);
+        events.push(ScriptEvent {
+            start_frame,
+            end_frame: start_frame.saturating_add(dur),
+            button,
+        });
+    }
+    events
+}
+
+fn active_input_script() -> &'static [ScriptEvent] {
+    static SCRIPT: OnceLock<Vec<ScriptEvent>> = OnceLock::new();
+    SCRIPT.get_or_init(|| {
+        std::env::var("B3_INPUT_SCRIPT")
+            .ok()
+            .map(|s| parse_input_script(&s))
+            .unwrap_or_default()
+    })
+}
+
+fn apply_script_input(frame: u64, base: Option<GamepadState>) -> Option<GamepadState> {
+    let script = active_input_script();
+    if script.is_empty() {
+        return base;
+    }
+    let mut st = base.unwrap_or_default();
+    for ev in script {
+        if frame >= ev.start_frame && frame < ev.end_frame {
+            match ev.button {
+                ScriptButton::Digital(bit) => st.buttons |= bit,
+                ScriptButton::Analog(idx) => st.analog_buttons[idx] = 255,
+            }
+        }
+    }
+    Some(st)
+}
 
 /// Maximum number of Xbox controller ports.
 pub const MAX_PORTS: usize = 4;
@@ -123,7 +232,9 @@ impl XppState {
     fn connected_mask(input: &dyn InputSource) -> u32 {
         let mut mask = 0u32;
         for port in 0..MAX_PORTS {
-            if input.poll_gamepad(port as u8).is_some() {
+            if input.poll_gamepad(port as u8).is_some()
+                || (port == 0 && !active_input_script().is_empty())
+            {
                 mask |= 1u32 << port;
             }
         }
@@ -140,7 +251,12 @@ impl XppState {
     }
 
     fn poll_state(&mut self, input: &dyn InputSource, port: usize) -> Option<XInputStateGuest> {
-        let current = input.poll_gamepad(port as u8)?;
+        let raw = input.poll_gamepad(port as u8);
+        let current = if port == 0 {
+            apply_script_input(VIRTUAL_FRAME.load(Ordering::Relaxed), raw)?
+        } else {
+            raw?
+        };
         if self.last_states[port] != Some(current) {
             self.packet_numbers[port] = self.packet_numbers[port].wrapping_add(1);
             self.last_states[port] = Some(current);
@@ -235,7 +351,9 @@ pub fn register_all(table: &mut DispatchTable, input: Arc<dyn InputSource>) {
         let input = Arc::clone(&input);
         let shim: Arc<NativeShimFn> = Arc::new(move |ctx, mem, _table| {
             let port = read_stack_arg(ctx, mem, 1)?;
-            let handle = if (port as usize) < MAX_PORTS && input.poll_gamepad(port as u8).is_some()
+            let handle = if (port as usize) < MAX_PORTS
+                && (input.poll_gamepad(port as u8).is_some()
+                    || (port == 0 && !active_input_script().is_empty()))
             {
                 XINPUT_HANDLE_BASE + port
             } else {
@@ -565,6 +683,36 @@ mod tests {
                 )
                 .unwrap(),
             ERROR_DEVICE_NOT_CONNECTED
+        );
+    }
+
+    #[test]
+    fn parse_input_script_handles_frames_buttons_and_durations() {
+        let events = parse_input_script("f450:start, f600:a:12, 750:down:4, bad:entry");
+        assert_eq!(events.len(), 3);
+        assert_eq!(
+            events[0],
+            ScriptEvent {
+                start_frame: 450,
+                end_frame: 460,
+                button: ScriptButton::Digital(XINPUT_GAMEPAD_START),
+            }
+        );
+        assert_eq!(
+            events[1],
+            ScriptEvent {
+                start_frame: 600,
+                end_frame: 612,
+                button: ScriptButton::Analog(XINPUT_GAMEPAD_A),
+            }
+        );
+        assert_eq!(
+            events[2],
+            ScriptEvent {
+                start_frame: 750,
+                end_frame: 754,
+                button: ScriptButton::Digital(XINPUT_GAMEPAD_DPAD_DOWN),
+            }
         );
     }
 }

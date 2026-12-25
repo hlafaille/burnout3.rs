@@ -12,8 +12,8 @@ use b3_runtime::{Abi, DispatchTable, GuestMemory, read_stack_arg, return_with_ab
 
 use crate::D3d8Context;
 use crate::pushbuffer::{
-    build_fixed_vertex_uniforms, build_render_state_key, d3d_primitive_to_xbox, default_fs_wgsl,
-    default_vs_wgsl, flush_pending_guest_pushbuffer,
+    build_fixed_vertex_uniforms_with_mem, build_render_state_key, d3d_primitive_to_xbox,
+    default_fs_wgsl, default_vs_wgsl, flush_pending_guest_pushbuffer,
 };
 
 const S_OK: u32 = 0;
@@ -21,7 +21,31 @@ const D3DFMT_INDEX32: u32 = 102;
 
 /// Builds a [`VertexLayout`] from the active Xbox D3D8 FVF handle and stream stride.
 /// Matches `@location(0..=6)` in `b3_gpu_bridge::fixed_func`.
+/// For retail Burnout 3 programmable NV2A shaders (`(fvf & 1) != 0`), decodes the known
+/// garage/car/world vertex formats (`stride == 28`: pos + packed normal + color + uv0).
 fn vertex_layout_from_fvf(fvf: u32, stride: u32) -> VertexLayout {
+    if (fvf & 1) != 0 && stride == 28 {
+        return VertexLayout {
+            stride: 28,
+            attributes: vec![
+                VertexAttribute {
+                    location: 0,
+                    offset: 0,
+                    format: VertexFormat::Float3,
+                },
+                VertexAttribute {
+                    location: 2,
+                    offset: 16,
+                    format: VertexFormat::Unorm8x4,
+                },
+                VertexAttribute {
+                    location: 3,
+                    offset: 20,
+                    format: VertexFormat::Float2,
+                },
+            ],
+        };
+    }
     let effective_stride = stride.max(12);
     let mut attributes = Vec::with_capacity(4);
     let (pos_fmt, mut offset) = if (fvf & 0x0E) == 0x04 && effective_stride >= 16 {
@@ -203,6 +227,176 @@ fn read_u16_indices(
     }
 }
 
+fn parse_dump_3d_config() -> Option<(u32, String)> {
+    static CFG: std::sync::OnceLock<Option<(u32, String)>> = std::sync::OnceLock::new();
+    CFG.get_or_init(|| {
+        let raw = std::env::var("B3_DUMP_3D").ok()?;
+        let (idx_str, path) = raw.split_once(':')?;
+        let idx = idx_str.trim().parse::<u32>().ok()?;
+        Some((idx, path.trim().to_string()))
+    })
+    .clone()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn maybe_dump_3d_draw(
+    draw_idx: u32,
+    mem: &GuestMemory,
+    st: &crate::D3d8HleState,
+    prim_type: u32,
+    index_count: u32,
+    idx_va: u32,
+    vb_va: u32,
+    data_va: u32,
+    stride: u32,
+    vbytes: &[u8],
+    indices: &[u16],
+    uniforms: &[u8],
+    vs_wgsl: &str,
+    fs_wgsl: &str,
+    rs_key: &b3_gpu_bridge::encoder::RenderStateKey,
+) {
+    let Some((target_idx, path)) = parse_dump_3d_config() else {
+        return;
+    };
+    if draw_idx != target_idx {
+        return;
+    }
+    use std::fmt::Write;
+    let mut out = String::with_capacity(8192);
+    let _ = writeln!(out, "=== B3_DUMP_3D draw={draw_idx} ===");
+    let _ = writeln!(
+        out,
+        "prim={prim_type} ic={index_count} idx_va={idx_va:#010X} vb0={vb_va:#010X} data_va={data_va:#010X} stride={stride}"
+    );
+    let _ = writeln!(
+        out,
+        "vs={:#010X} ps={:#010X} viewport={:?}",
+        st.active_vertex_shader, st.active_pixel_shader, st.viewport
+    );
+    let _ = writeln!(
+        out,
+        "render_state: cull={:?} depth_test={} depth_write={} depth_op={:?} blend={} src={:?} dst={:?}",
+        rs_key.cull,
+        rs_key.depth_test,
+        rs_key.depth_write,
+        rs_key.depth_op,
+        rs_key.blend_enabled,
+        rs_key.src_blend,
+        rs_key.dst_blend
+    );
+    for stage in 0..4usize {
+        let tva = st.bound_textures[stage];
+        let info = resolve_guest_d3d_texture(mem, tva)
+            .map(|(d, w, h, f, bl)| format!("data={d:#010X} {w}x{h} {f:?} bytes={bl}"))
+            .unwrap_or_else(|| "none".to_string());
+        let _ = writeln!(out, "tex[{stage}]: va={tva:#010X} ({info})");
+    }
+
+    let _ = writeln!(out, "\n--- global matrices 0x004D6670..0x004D67B0 ---");
+    for m_idx in 0..5u32 {
+        let base = 0x004D_6670u32 + m_idx * 0x40;
+        let _ = writeln!(out, "  mat @ {base:#010X}:");
+        for r in 0..4u32 {
+            let rb = base + r * 16;
+            let f0 = f32::from_bits(mem.read_u32(rb).unwrap_or(0));
+            let f1 = f32::from_bits(mem.read_u32(rb + 4).unwrap_or(0));
+            let f2 = f32::from_bits(mem.read_u32(rb + 8).unwrap_or(0));
+            let f3 = f32::from_bits(mem.read_u32(rb + 12).unwrap_or(0));
+            let _ = writeln!(out, "    r{r}: [{f0:.5}, {f1:.5}, {f2:.5}, {f3:.5}]");
+        }
+    }
+    let _ = writeln!(out, "\n--- non-zero D3D__VertexShaderConstants (0x0035FDF8) ---");
+    for r in 0..192u32 {
+        let base = 0x0035_FDF8u32 + r * 16;
+        let x = f32::from_bits(mem.read_u32(base).unwrap_or(0));
+        let y = f32::from_bits(mem.read_u32(base + 4).unwrap_or(0));
+        let z = f32::from_bits(mem.read_u32(base + 8).unwrap_or(0));
+        let w = f32::from_bits(mem.read_u32(base + 12).unwrap_or(0));
+        if x != 0.0 || y != 0.0 || z != 0.0 || w != 0.0 {
+            let _ = writeln!(out, "  c[{r:3}] = [{x:.5}, {y:.5}, {z:.5}, {w:.5}]");
+        }
+    }
+
+    let mut wvp = [0.0f32; 16];
+    if uniforms.len() >= 64 {
+        for (i, slot) in wvp.iter_mut().enumerate() {
+            *slot = f32::from_le_bytes(uniforms[i * 4..i * 4 + 4].try_into().unwrap());
+        }
+    }
+    let _ = writeln!(out, "\n--- uploaded wvp (WGSL column-major) ---");
+    for r in 0..4 {
+        let _ = writeln!(
+            out,
+            "  row{r} = [{:.5}, {:.5}, {:.5}, {:.5}]",
+            wvp[r],
+            wvp[4 + r],
+            wvp[8 + r],
+            wvp[12 + r]
+        );
+    }
+
+    let stride_usize = stride as usize;
+    let sample_n = (vbytes.len() / stride_usize.max(1)).min(6);
+    let mut in_ndc = 0usize;
+    let _ = writeln!(out, "\n--- first {sample_n} vertices + clip/NDC ---");
+    for v in 0..sample_n {
+        let off = v * stride_usize;
+        if off + 12 > vbytes.len() {
+            break;
+        }
+        let x = f32::from_le_bytes(vbytes[off..off + 4].try_into().unwrap());
+        let y = f32::from_le_bytes(vbytes[off + 4..off + 8].try_into().unwrap());
+        let z = f32::from_le_bytes(vbytes[off + 8..off + 12].try_into().unwrap());
+        // WGSL: out.position = uniforms.world_view_proj * vec4(x, y, z, 1.0)
+        let cx = wvp[0] * x + wvp[4] * y + wvp[8] * z + wvp[12];
+        let cy = wvp[1] * x + wvp[5] * y + wvp[9] * z + wvp[13];
+        let cz = wvp[2] * x + wvp[6] * y + wvp[10] * z + wvp[14];
+        let cw = wvp[3] * x + wvp[7] * y + wvp[11] * z + wvp[15];
+        let (nx, ny, nz, ok) = if cw.abs() > 1e-6 {
+            let nx = cx / cw;
+            let ny = cy / cw;
+            let nz = cz / cw;
+            let ok = nx.abs() <= 1.0 && ny.abs() <= 1.0 && (0.0..=1.0).contains(&nz);
+            (nx, ny, nz, ok)
+        } else {
+            (f32::NAN, f32::NAN, f32::NAN, false)
+        };
+        if ok {
+            in_ndc += 1;
+        }
+        let _ = writeln!(
+            out,
+            "  v[{v}]: pos=({x:.3},{y:.3},{z:.3}) clip=({cx:.3},{cy:.3},{cz:.3},{cw:.3}) ndc=({nx:.3},{ny:.3},{nz:.3}) {}",
+            if ok { "IN_NDC" } else { "CLIPPED" }
+        );
+    }
+    let idx_n = indices.len().min(12);
+    let _ = writeln!(out, "\n--- first {idx_n} indices: {:?} ---", &indices[..idx_n]);
+    let vs_ptr = st.active_vertex_shader & !1;
+    if (st.active_vertex_shader & 1) != 0 && vs_ptr >= 0x0001_0000 {
+        let _ = writeln!(out, "\n--- VS_OBJ @ {vs_ptr:#010X} (+0x100..+0x240) ---");
+        for i in 64..144u32 {
+            let w = mem.read_u32(vs_ptr + i * 4).unwrap_or(0);
+            if i % 4 == 0 {
+                let _ = write!(out, "  +{:#04x}:", i * 4);
+            }
+            let _ = write!(out, " {w:#010X}");
+            if i % 4 == 3 {
+                let _ = writeln!(out);
+            }
+        }
+    }
+    let _ = writeln!(out, "\n--- vs_wgsl ---\n{vs_wgsl}");
+    let _ = writeln!(out, "\n--- fs_wgsl ---\n{fs_wgsl}");
+
+    if let Some(parent) = std::path::Path::new(&path).parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(&path, out);
+    eprintln!("DUMP_3D draw={draw_idx} path={path} in_ndc={in_ndc}/{sample_n}");
+}
+
 /// Registers all Xbox D3D8 draw-call shims into `table`.
 pub fn register(table: &mut DispatchTable, ctx: Arc<D3d8Context>) {
     {
@@ -237,11 +431,16 @@ pub fn register(table: &mut DispatchTable, ctx: Arc<D3d8Context>) {
                         mem.read_bytes(data_va.wrapping_add(start_byte), &mut vbytes)?;
 
                         let prim = d3d_primitive_to_xbox(prim_type);
-                        let vs_wgsl = default_vs_wgsl(&st);
-                        let fs_wgsl = default_fs_wgsl(&st);
-                        let uniforms = build_fixed_vertex_uniforms(&st);
                         let layout = vertex_layout_from_fvf(st.active_vertex_shader, stride);
-                        let rs_key = build_render_state_key(&st, PrimitiveTopology::TriangleList);
+                        let vs_wgsl = default_vs_wgsl(&st, &layout);
+                        let fs_wgsl = default_fs_wgsl(&st);
+                        let uniforms = build_fixed_vertex_uniforms_with_mem(&st, mem);
+                        let mut rs_key = build_render_state_key(&st, PrimitiveTopology::TriangleList);
+                        if (st.active_vertex_shader & 1) != 0 {
+                            rs_key.cull = CullMode::None;
+                            rs_key.depth_test = true;
+                            rs_key.depth_write = true;
+                        }
                         let mut bridge = c.bridge.lock().unwrap();
                         let mut gpu = c.gpu.lock().unwrap();
                         let textures = resolve_bound_textures(mem, &st, &mut bridge, &mut *gpu);
@@ -291,6 +490,16 @@ pub fn register(table: &mut DispatchTable, ctx: Arc<D3d8Context>) {
                     } else {
                         0
                     };
+                    static DIV_CNT: std::sync::atomic::AtomicU32 =
+                        std::sync::atomic::AtomicU32::new(0);
+                    let div_n = DIV_CNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if div_n < 15 || div_n % 500 == 0 {
+                        let (vb0, st0) = st.vertex_streams[0];
+                        eprintln!(
+                            "TRACE DrawIndexedVertices(#{div_n}) prim={prim_type} ic={index_count} idx_va={idx_va:#010X} vb0={vb0:#010X} stride={st0} vs={:#010X} ps={:#010X} t0={:#010X}",
+                            st.active_vertex_shader, st.active_pixel_shader, st.bound_textures[0]
+                        );
+                    }
                     let indices = read_u16_indices(mem, idx_va, index_count, 0)?;
                     let (vb_va, stride) = st.vertex_streams[0];
                     if vb_va != 0 && stride > 0 && !indices.is_empty() {
@@ -312,11 +521,33 @@ pub fn register(table: &mut DispatchTable, ctx: Arc<D3d8Context>) {
                         mem.read_bytes(data_va.wrapping_add(base_byte), &mut vbytes)?;
 
                         let prim = d3d_primitive_to_xbox(prim_type);
-                        let vs_wgsl = default_vs_wgsl(&st);
-                        let fs_wgsl = default_fs_wgsl(&st);
-                        let uniforms = build_fixed_vertex_uniforms(&st);
                         let layout = vertex_layout_from_fvf(st.active_vertex_shader, stride);
-                        let rs_key = build_render_state_key(&st, PrimitiveTopology::TriangleList);
+                        let vs_wgsl = default_vs_wgsl(&st, &layout);
+                        let fs_wgsl = default_fs_wgsl(&st);
+                        let uniforms = build_fixed_vertex_uniforms_with_mem(&st, mem);
+                        let mut rs_key = build_render_state_key(&st, PrimitiveTopology::TriangleList);
+                        if (st.active_vertex_shader & 1) != 0 {
+                            rs_key.cull = CullMode::None;
+                            rs_key.depth_test = true;
+                            rs_key.depth_write = true;
+                        }
+                        maybe_dump_3d_draw(
+                            div_n,
+                            mem,
+                            &st,
+                            prim_type,
+                            index_count,
+                            idx_va,
+                            vb_va,
+                            data_va,
+                            stride,
+                            &vbytes,
+                            &indices,
+                            &uniforms,
+                            &vs_wgsl,
+                            &fs_wgsl,
+                            &rs_key,
+                        );
                         let mut bridge = c.bridge.lock().unwrap();
                         let mut gpu = c.gpu.lock().unwrap();
                         let textures = resolve_bound_textures(mem, &st, &mut bridge, &mut *gpu);
@@ -367,10 +598,7 @@ pub fn register(table: &mut DispatchTable, ctx: Arc<D3d8Context>) {
                     let mut gpu = c.gpu.lock().unwrap();
                     // Retail Burnout 3 uses pre-transformed 2D vertices (`stride == 24`:
                     // pos.xy, u/z, v/rhw, ARGB diffuse at +16, pad at +20) via `DrawVerticesUP`.
-                    if stride == 24
-                        && (st.active_vertex_shader == 0x08
-                            || (st.active_vertex_shader & 0x0E) == 0x04)
-                    {
+                    if stride == 24 {
                         let resolved_tex = resolve_guest_d3d_texture(mem, st.bound_textures[0])
                             .or_else(|| {
                                 let fallback_va = mem.read_u32(0x004A_1B78).unwrap_or(0);
@@ -466,10 +694,10 @@ pub fn register(table: &mut DispatchTable, ctx: Arc<D3d8Context>) {
                         }
                         bridge.submit_im2d(&mut *gpu, prim, &verts, None, bound_tex, &rs_key);
                     } else {
-                        let vs_wgsl = default_vs_wgsl(&st);
-                        let fs_wgsl = default_fs_wgsl(&st);
-                        let uniforms = build_fixed_vertex_uniforms(&st);
                         let layout = vertex_layout_from_fvf(st.active_vertex_shader, stride);
+                        let vs_wgsl = default_vs_wgsl(&st, &layout);
+                        let fs_wgsl = default_fs_wgsl(&st);
+                        let uniforms = build_fixed_vertex_uniforms_with_mem(&st, mem);
                         let textures = resolve_bound_textures(mem, &st, &mut bridge, &mut *gpu);
                         bridge.submit_3d_batch(
                             &mut *gpu,
@@ -518,11 +746,14 @@ pub fn register(table: &mut DispatchTable, ctx: Arc<D3d8Context>) {
 
                     let st = c.state.lock().unwrap();
                     let prim = d3d_primitive_to_xbox(prim_type);
-                    let vs_wgsl = default_vs_wgsl(&st);
-                    let fs_wgsl = default_fs_wgsl(&st);
-                    let uniforms = build_fixed_vertex_uniforms(&st);
                     let layout = vertex_layout_from_fvf(st.active_vertex_shader, stride);
-                    let rs_key = build_render_state_key(&st, PrimitiveTopology::TriangleList);
+                    let vs_wgsl = default_vs_wgsl(&st, &layout);
+                    let fs_wgsl = default_fs_wgsl(&st);
+                    let uniforms = build_fixed_vertex_uniforms_with_mem(&st, mem);
+                    let mut rs_key = build_render_state_key(&st, PrimitiveTopology::TriangleList);
+                    if (st.active_vertex_shader & 1) != 0 {
+                        rs_key.cull = CullMode::None;
+                    }
                     let mut bridge = c.bridge.lock().unwrap();
                     let mut gpu = c.gpu.lock().unwrap();
                     let textures = resolve_bound_textures(mem, &st, &mut bridge, &mut *gpu);
@@ -571,7 +802,7 @@ mod tests {
         st.transforms[2][12] = 3.0;
         st.transforms[2][13] = 4.0;
         st.transforms[2][14] = 5.0;
-        let bytes = build_fixed_vertex_uniforms(&st);
+        let bytes = crate::pushbuffer::build_fixed_vertex_uniforms(&st);
         assert_eq!(bytes.len(), 208);
         // WGSL column-major puts translation in col 3 (floats 12, 13, 14).
         let read_f32 = |idx: usize| {
