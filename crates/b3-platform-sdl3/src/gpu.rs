@@ -533,15 +533,24 @@ impl GpuDevice for Sdl3GpuDevice {
     }
 
     fn present(&mut self) {
+        let t0 = std::time::Instant::now();
         let tex_uploads = std::mem::take(&mut self.pending_texture_uploads);
         let buf_uploads = std::mem::take(&mut self.pending_buffer_uploads);
         let draws = std::mem::take(&mut self.pending_draws);
+        let n_tex = tex_uploads.len();
+        let b_tex: usize = tex_uploads.iter().map(|u| u.data.len()).sum();
+        let n_buf = buf_uploads.len();
+        let n_draw = draws.len();
+        let mut copy_us: u128 = 0;
+        let mut acquire_us: u128 = 0;
+        let mut submit_us: u128 = 0;
 
         if let Some(dev) = self.device.as_ref()
             && self.swapchain_claimed
             && !self.window_raw.is_null()
             && let Ok(cmd) = dev.acquire_command_buffer()
         {
+            let tc0 = std::time::Instant::now();
             // 1. Copy pass: pack all staged buffer & texture uploads into one reusable TransferBuffer.
             if !tex_uploads.is_empty() || !buf_uploads.is_empty() {
                 let mut total_bytes: u32 = 0;
@@ -659,7 +668,9 @@ impl GpuDevice for Sdl3GpuDevice {
                 }
             }
 
+            copy_us = tc0.elapsed().as_micros();
             // 2. Render pass: acquire swapchain texture, clear, replay draws, submit.
+            let ta0 = std::time::Instant::now();
             let mut raw_swapchain: *mut sdl3::sys::gpu::SDL_GPUTexture = std::ptr::null_mut();
             let mut sw_w: u32 = 0;
             let mut sw_h: u32 = 0;
@@ -672,6 +683,7 @@ impl GpuDevice for Sdl3GpuDevice {
                     &mut sw_h,
                 )
             };
+            acquire_us = ta0.elapsed().as_micros();
             if acquired && !raw_swapchain.is_null() {
                 let target_info = sdl3::sys::gpu::SDL_GPUColorTargetInfo {
                     texture: raw_swapchain,
@@ -844,7 +856,54 @@ impl GpuDevice for Sdl3GpuDevice {
                 }
             }
 
+            let ts0 = std::time::Instant::now();
             let _ = cmd.submit();
+            submit_us = ts0.elapsed().as_micros();
+        }
+        {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static LAST_NS: AtomicU64 = AtomicU64::new(0);
+            static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+            static SUM_PRESENT: AtomicU64 = AtomicU64::new(0);
+            static SUM_COPY: AtomicU64 = AtomicU64::new(0);
+            static SUM_ACQ: AtomicU64 = AtomicU64::new(0);
+            static SUM_SUB: AtomicU64 = AtomicU64::new(0);
+            static SUM_TEX: AtomicU64 = AtomicU64::new(0);
+            static SUM_BTEX: AtomicU64 = AtomicU64::new(0);
+            static SUM_BUF: AtomicU64 = AtomicU64::new(0);
+            static SUM_DRAW: AtomicU64 = AtomicU64::new(0);
+            static CNT: AtomicU64 = AtomicU64::new(0);
+            let pres_us = t0.elapsed().as_micros() as u64;
+            SUM_PRESENT.fetch_add(pres_us, Ordering::Relaxed);
+            SUM_COPY.fetch_add(copy_us as u64, Ordering::Relaxed);
+            SUM_ACQ.fetch_add(acquire_us as u64, Ordering::Relaxed);
+            SUM_SUB.fetch_add(submit_us as u64, Ordering::Relaxed);
+            SUM_TEX.fetch_add(n_tex as u64, Ordering::Relaxed);
+            SUM_BTEX.fetch_add(b_tex as u64, Ordering::Relaxed);
+            SUM_BUF.fetch_add(n_buf as u64, Ordering::Relaxed);
+            SUM_DRAW.fetch_add(n_draw as u64, Ordering::Relaxed);
+            let c = CNT.fetch_add(1, Ordering::Relaxed) + 1;
+            if c % 30 == 0 && std::env::var_os("B3_PERF").is_some() {
+                let ep = EPOCH.get_or_init(std::time::Instant::now);
+                let now = ep.elapsed().as_nanos() as u64;
+                let prev = LAST_NS.swap(now, Ordering::Relaxed);
+                let dt_ms = if prev == 0 { 1.0 } else { (now - prev) as f64 / 1_000_000.0 };
+                let fps = 30_000.0 / dt_ms.max(0.001);
+                let sp = SUM_PRESENT.swap(0, Ordering::Relaxed) as f64 / 30_000.0;
+                let sc = SUM_COPY.swap(0, Ordering::Relaxed) as f64 / 30_000.0;
+                let sa = SUM_ACQ.swap(0, Ordering::Relaxed) as f64 / 30_000.0;
+                let ss = SUM_SUB.swap(0, Ordering::Relaxed) as f64 / 30_000.0;
+                let st = SUM_TEX.swap(0, Ordering::Relaxed);
+                let sbt = SUM_BTEX.swap(0, Ordering::Relaxed) / 1024;
+                let sb = SUM_BUF.swap(0, Ordering::Relaxed);
+                let sd = SUM_DRAW.swap(0, Ordering::Relaxed);
+                eprintln!(
+                    "PERF f={c} fps={fps:.1} frame_ms={:.1} present_ms={sp:.2} (copy={sc:.2} acq={sa:.2} sub={ss:.2}) tex={st}({sbt}KB) buf={sb} draws={sd} live_tex={} live_buf={}",
+                    dt_ms / 30.0,
+                    self.textures.len(),
+                    self.buffers.len(),
+                );
+            }
         }
 
         // Release transient per-frame vertex/index buffers after command submission.
