@@ -568,6 +568,54 @@ pub fn register(table: &mut DispatchTable, kernel: Arc<XboxKernelState>) {
         }),
     );
 
+    // RtlTimeFieldsToTime (304): stdcall(2) = 8 bytes
+    // (PTIME_FIELDS TimeFields, PLARGE_INTEGER Time) -> BOOLEAN
+    table.register_native_symbol(
+        "xboxkrnl::ordinal_304",
+        Arc::new(move |ctx, mem, _table| {
+            let fields_ptr = read_stack_arg(ctx, mem, 0)?;
+            let time_ptr = read_stack_arg(ctx, mem, 1)?;
+            let ok = if fields_ptr != 0 && time_ptr != 0 {
+                let year = mem.read_u16(fields_ptr)? as i16 as i64;
+                let month = mem.read_u16(fields_ptr.wrapping_add(2))? as i16 as i64;
+                let day = mem.read_u16(fields_ptr.wrapping_add(4))? as i16 as i64;
+                let hour = mem.read_u16(fields_ptr.wrapping_add(6))? as i16 as i64;
+                let min = mem.read_u16(fields_ptr.wrapping_add(8))? as i16 as i64;
+                let sec = mem.read_u16(fields_ptr.wrapping_add(10))? as i16 as i64;
+                let ms = mem.read_u16(fields_ptr.wrapping_add(12))? as i16 as i64;
+                let valid = (1601..=30827).contains(&year)
+                    && (1..=12).contains(&month)
+                    && (1..=31).contains(&day)
+                    && (0..24).contains(&hour)
+                    && (0..60).contains(&min)
+                    && (0..60).contains(&sec)
+                    && (0..1000).contains(&ms);
+                if valid {
+                    // Howard Hinnant days_from_civil shifted from 1970-01-01 to 1601-01-01 (+134774 days).
+                    let y = if month <= 2 { year - 1 } else { year };
+                    let era = y.div_euclid(400);
+                    let yoe = y - era * 400;
+                    let mp = if month > 2 { month - 3 } else { month + 9 };
+                    let doy = (153 * mp + 2) / 5 + day - 1;
+                    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+                    let unix_days = era * 146_097 + doe - 719_468;
+                    let ft_days = unix_days + 134_774;
+                    let total_ms = (((ft_days * 24 + hour) * 60 + min) * 60 + sec) * 1000 + ms;
+                    let ft = (total_ms.max(0) as u64).saturating_mul(10_000);
+                    mem.write_u32(time_ptr, ft as u32)?;
+                    mem.write_u32(time_ptr.wrapping_add(4), (ft >> 32) as u32)?;
+                    1u32
+                } else {
+                    0u32
+                }
+            } else {
+                0u32
+            };
+            return_with_abi(ctx, mem, Abi::Stdcall { stack_bytes: 8 }, ok)?;
+            Ok(())
+        }),
+    );
+
     // RtlTimeToTimeFields (305): stdcall(2) = 8 bytes
     // (PLARGE_INTEGER Time, PTIME_FIELDS TimeFields)
     table.register_native_symbol(
