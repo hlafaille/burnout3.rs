@@ -57,6 +57,11 @@ pub struct D3d8HleState {
     pub transforms: [[f32; 16]; 4],
     pub active_vertex_shader: u32,
     pub active_pixel_shader: u32,
+    pub next_shader_handle: u32,
+    pub vertex_shaders: HashMap<u32, String>,
+    pub pixel_shaders: HashMap<u32, String>,
+    pub vs_constants: [[f32; 4]; 192],
+    pub ps_constants: [[f32; 4]; 16],
     pub(crate) next_alloc_va: u32,
     pub(crate) scissor: [i32; 4],
 }
@@ -97,6 +102,11 @@ impl D3d8HleState {
             transforms,
             active_vertex_shader: 0,
             active_pixel_shader: 0,
+            next_shader_handle: 1,
+            vertex_shaders: HashMap::new(),
+            pixel_shaders: HashMap::new(),
+            vs_constants: [[0.0; 4]; 192],
+            ps_constants: [[0.0; 4]; 16],
             next_alloc_va: D3D8_GUEST_HEAP_BASE,
             scissor: [0, 0, 640, 480],
         }

@@ -120,19 +120,103 @@ pub(crate) fn build_render_state_key(
     }
 }
 
-/// Generates a default fixed-function vertex shader WGSL source.
-pub(crate) fn default_vs_wgsl(_state: &D3d8HleState) -> String {
+/// Multiplies two row-major 4x4 matrices (`a * b`).
+fn mat4_mul(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
+    let mut out = [0.0f32; 16];
+    for r in 0..4 {
+        for c in 0..4 {
+            out[r * 4 + c] = a[r * 4] * b[c]
+                + a[r * 4 + 1] * b[4 + c]
+                + a[r * 4 + 2] * b[8 + c]
+                + a[r * 4 + 3] * b[12 + c];
+        }
+    }
+    out
+}
+
+/// Builds the 208-byte uniform buffer matching `b3_gpu_bridge::fixed_func::FixedVertexUniforms`.
+///
+/// Row-major D3D matrices (`v_row * M`) have the exact same memory layout as column-major
+/// WGSL matrices (`M_col * v_col`), with translation at float indices `12, 13, 14`.
+pub(crate) fn build_fixed_vertex_uniforms(state: &D3d8HleState) -> Vec<u8> {
+    // D3D8 transform indices: 0 = View, 1 = Projection, 2/3 = World.
+    let view = &state.transforms[0];
+    let proj = &state.transforms[1];
+    let world = &state.transforms[2];
+    let wv = mat4_mul(world, view);
+    let wvp = mat4_mul(&wv, proj);
+    let world_t = *world;
+
+    let inv_w = if state.viewport[2] > 1.0 {
+        2.0 / state.viewport[2]
+    } else {
+        2.0 / 640.0
+    };
+    let inv_h = if state.viewport[3] > 1.0 {
+        2.0 / state.viewport[3]
+    } else {
+        2.0 / 480.0
+    };
+
+    let mut out = Vec::with_capacity(208);
+    for f in wvp {
+        out.extend_from_slice(&f.to_le_bytes());
+    }
+    for f in world_t {
+        out.extend_from_slice(&f.to_le_bytes());
+    }
+    // viewport_inv
+    for f in [inv_w, inv_h, 0.0f32, 0.0f32] {
+        out.extend_from_slice(&f.to_le_bytes());
+    }
+    // light_dir (default directional key light)
+    for f in [0.0f32, 1.0f32, -0.5f32, 0.0f32] {
+        out.extend_from_slice(&f.to_le_bytes());
+    }
+    // light_diffuse
+    for f in [0.85f32, 0.85f32, 0.85f32, 1.0f32] {
+        out.extend_from_slice(&f.to_le_bytes());
+    }
+    // light_ambient
+    for f in [0.35f32, 0.35f32, 0.35f32, 1.0f32] {
+        out.extend_from_slice(&f.to_le_bytes());
+    }
+    // fog_params (start, end, density, unused)
+    for f in [0.0f32, 1000.0f32, 0.0f32, 0.0f32] {
+        out.extend_from_slice(&f.to_le_bytes());
+    }
+    out
+}
+
+/// Generates a vertex shader WGSL source from the active programmable VS or FVF fixed-function key.
+pub(crate) fn default_vs_wgsl(state: &D3d8HleState) -> String {
+    let vs = state.active_vertex_shader;
+    if (vs & 1) != 0
+        && let Some(wgsl) = state.vertex_shaders.get(&vs)
+    {
+        return wgsl.clone();
+    }
+    let has_normal = (vs & 0x0010) != 0;
+    let has_color = (vs & 0x0040) != 0;
+    let num_uv_sets = ((vs >> 8) & 0x0F).min(4) as u8;
+    let lit = has_normal && state.render_states[137] != 0; // D3DRS_LIGHTING (desktop fallback)
     build_fixed_vertex_wgsl(&FixedFuncVertexKey {
         pre_transformed_2d: false,
-        has_color: false,
-        num_uv_sets: 0,
-        lit: false,
+        has_color,
+        num_uv_sets,
+        lit,
         fog_enabled: false,
     })
 }
 
-/// Generates a default register-combiner fragment shader WGSL source.
+/// Generates a fragment shader WGSL source from the active programmable PS or bound texture stages.
 pub(crate) fn default_fs_wgsl(state: &D3d8HleState) -> String {
+    let ps = state.active_pixel_shader;
+    if ps != 0
+        && let Some(wgsl) = state.pixel_shaders.get(&ps)
+    {
+        return wgsl.clone();
+    }
     let mut bound_mask = 0u8;
     for (stage, &tex_va) in state.bound_textures.iter().enumerate() {
         if tex_va != 0 {

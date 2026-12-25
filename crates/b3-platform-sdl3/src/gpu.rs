@@ -81,6 +81,8 @@ pub struct Sdl3GpuDevice {
     scissor: (i32, i32, u32, u32),
     swapchain_claimed: bool,
     swapchain_format: SdlTextureFormat,
+    depth_format: SdlTextureFormat,
+    depth_texture: Option<(u32, u32, Texture<'static>)>,
     frame_count: u64,
 }
 
@@ -119,6 +121,30 @@ impl Sdl3GpuDevice {
             None => (None, None, ShaderFormatCap::SpirV, false, SdlTextureFormat::B8g8r8a8Unorm),
         };
 
+        let depth_format = if let Some(dev) = device.as_ref() {
+            let candidates = [
+                SdlTextureFormat::D24UnormS8Uint,
+                SdlTextureFormat::D32FloatS8Uint,
+                SdlTextureFormat::D32Float,
+                SdlTextureFormat::D16Unorm,
+            ];
+            candidates
+                .into_iter()
+                .find(|&fmt| {
+                    unsafe {
+                        sdl3::sys::gpu::SDL_GPUTextureSupportsFormat(
+                            dev.raw(),
+                            std::mem::transmute::<SdlTextureFormat, sdl3::sys::gpu::SDL_GPUTextureFormat>(fmt),
+                            sdl3::sys::gpu::SDL_GPUTextureType::_2D,
+                            sdl3::sys::gpu::SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET,
+                        )
+                    }
+                })
+                .unwrap_or(SdlTextureFormat::D32Float)
+        } else {
+            SdlTextureFormat::D24UnormS8Uint
+        };
+
         let (w, h) = window.size_in_pixels();
         Self {
             device,
@@ -142,6 +168,8 @@ impl Sdl3GpuDevice {
             scissor: (0, 0, w, h),
             swapchain_claimed,
             swapchain_format,
+            depth_format,
+            depth_texture: None,
             frame_count: 0,
         }
     }
@@ -458,7 +486,11 @@ impl GpuDevice for Sdl3GpuDevice {
                     sdl3::gpu::ColorTargetBlendState::new()
                         .with_enable_blend(desc.blend_enabled)
                         .with_src_color_blendfactor(map_blend_factor(desc.src_blend))
-                        .with_dst_color_blendfactor(map_blend_factor(desc.dst_blend)),
+                        .with_dst_color_blendfactor(map_blend_factor(desc.dst_blend))
+                        .with_color_blend_op(sdl3::gpu::BlendOp::Add)
+                        .with_src_alpha_blendfactor(map_blend_factor(desc.src_blend))
+                        .with_dst_alpha_blendfactor(map_blend_factor(desc.dst_blend))
+                        .with_alpha_blend_op(sdl3::gpu::BlendOp::Add),
                 )];
 
             let vertex_input = sdl3::gpu::VertexInputState::new()
@@ -466,13 +498,14 @@ impl GpuDevice for Sdl3GpuDevice {
                 .with_vertex_attributes(&attrs);
 
             let rasterizer = sdl3::gpu::RasterizerState::new().with_cull_mode(map_cull_mode(desc.cull));
-            // Keep depth test/write disabled until the render pass attaches a depth-stencil target.
             let depth_stencil = sdl3::gpu::DepthStencilState::new()
-                .with_enable_depth_test(false)
-                .with_enable_depth_write(false)
+                .with_enable_depth_test(desc.depth_test)
+                .with_enable_depth_write(desc.depth_write)
                 .with_compare_op(map_compare_op(desc.depth_op));
             let target_info = sdl3::gpu::GraphicsPipelineTargetInfo::new()
-                .with_color_target_descriptions(&color_targets);
+                .with_color_target_descriptions(&color_targets)
+                .with_has_depth_stencil_target(true)
+                .with_depth_stencil_format(self.depth_format);
 
             match dev
                 .create_graphics_pipeline()
@@ -704,12 +737,47 @@ impl GpuDevice for Sdl3GpuDevice {
                     cycle_resolve_texture: false,
                     ..Default::default()
                 };
+                let need_depth_resize = self
+                    .depth_texture
+                    .as_ref()
+                    .is_none_or(|(dw, dh, _)| *dw != sw_w.max(1) || *dh != sw_h.max(1));
+                if need_depth_resize {
+                    let info = TextureCreateInfo::new()
+                        .with_type(TextureType::_2D)
+                        .with_format(self.depth_format)
+                        .with_usage(TextureUsage::DEPTH_STENCIL_TARGET)
+                        .with_width(sw_w.max(1))
+                        .with_height(sw_h.max(1))
+                        .with_layer_count_or_depth(1)
+                        .with_num_levels(1)
+                        .with_sample_count(SampleCount::NoMultiSampling);
+                    self.depth_texture = dev
+                        .create_texture(info)
+                        .ok()
+                        .map(|t| (sw_w.max(1), sw_h.max(1), t));
+                }
+                let depth_target_opt = self.depth_texture.as_ref().map(|(_, _, dtex)| {
+                    sdl3::sys::gpu::SDL_GPUDepthStencilTargetInfo {
+                        texture: dtex.raw(),
+                        clear_depth: self.clear_depth,
+                        load_op: sdl3::sys::gpu::SDL_GPULoadOp::CLEAR,
+                        store_op: sdl3::sys::gpu::SDL_GPUStoreOp::DONT_CARE,
+                        stencil_load_op: sdl3::sys::gpu::SDL_GPULoadOp::CLEAR,
+                        stencil_store_op: sdl3::sys::gpu::SDL_GPUStoreOp::DONT_CARE,
+                        cycle: true,
+                        clear_stencil: self.clear_stencil,
+                        ..Default::default()
+                    }
+                });
+                let depth_target_ptr = depth_target_opt
+                    .as_ref()
+                    .map_or(std::ptr::null(), |dt| dt as *const _);
                 let raw_pass = unsafe {
                     sdl3::sys::gpu::SDL_BeginGPURenderPass(
                         cmd.raw(),
                         &target_info,
                         1,
-                        std::ptr::null(),
+                        depth_target_ptr,
                     )
                 };
                 if !raw_pass.is_null() {

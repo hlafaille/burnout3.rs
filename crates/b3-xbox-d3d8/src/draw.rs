@@ -12,27 +12,121 @@ use b3_runtime::{Abi, DispatchTable, GuestMemory, read_stack_arg, return_with_ab
 
 use crate::D3d8Context;
 use crate::pushbuffer::{
-    build_render_state_key, d3d_primitive_to_xbox, default_fs_wgsl, default_vs_wgsl,
-    flush_pending_guest_pushbuffer,
+    build_fixed_vertex_uniforms, build_render_state_key, d3d_primitive_to_xbox, default_fs_wgsl,
+    default_vs_wgsl, flush_pending_guest_pushbuffer,
 };
 
 const S_OK: u32 = 0;
 const D3DFMT_INDEX32: u32 = 102;
 
-fn layout_for_stride(stride: u32) -> VertexLayout {
+/// Builds a [`VertexLayout`] from the active Xbox D3D8 FVF handle and stream stride.
+/// Matches `@location(0..=6)` in `b3_gpu_bridge::fixed_func`.
+fn vertex_layout_from_fvf(fvf: u32, stride: u32) -> VertexLayout {
     let effective_stride = stride.max(12);
+    let mut attributes = Vec::with_capacity(4);
+    let (pos_fmt, mut offset) = if (fvf & 0x0E) == 0x04 && effective_stride >= 16 {
+        (VertexFormat::Float4, 16u32)
+    } else {
+        (VertexFormat::Float3, 12u32)
+    };
+    attributes.push(VertexAttribute {
+        location: 0,
+        offset: 0,
+        format: pos_fmt,
+    });
+
+    if (fvf & 0x0010) != 0 && offset + 12 <= effective_stride {
+        attributes.push(VertexAttribute {
+            location: 1,
+            offset,
+            format: VertexFormat::Float3,
+        });
+        offset += 12;
+    }
+    if (fvf & 0x0040) != 0 && offset + 4 <= effective_stride {
+        attributes.push(VertexAttribute {
+            location: 2,
+            offset,
+            format: VertexFormat::Unorm8x4,
+        });
+        offset += 4;
+    }
+    if (fvf & 0x0080) != 0 && offset + 4 <= effective_stride {
+        // Specular color present — skip offset so UV0 aligns properly.
+        offset += 4;
+    }
+    let num_uvs = ((fvf >> 8) & 0x0F).min(4);
+    for i in 0..num_uvs {
+        if offset + 8 <= effective_stride {
+            attributes.push(VertexAttribute {
+                location: 3 + i,
+                offset,
+                format: VertexFormat::Float2,
+            });
+            offset += 8;
+        }
+    }
+
     VertexLayout {
         stride: effective_stride,
-        attributes: vec![VertexAttribute {
-            location: 0,
-            offset: 0,
-            format: if effective_stride >= 16 {
-                VertexFormat::Float4
-            } else {
-                VertexFormat::Float3
-            },
-        }],
+        attributes,
     }
+}
+
+fn resolve_bound_textures(
+    mem: &GuestMemory,
+    st: &crate::D3d8HleState,
+    bridge: &mut b3_gpu_bridge::encoder::GpuBridge,
+    gpu: &mut dyn b3_platform::gpu::GpuDevice,
+) -> Vec<TextureId> {
+    let mut out = Vec::new();
+    for stage in 0..4usize {
+        let tex_va = st.bound_textures[stage];
+        let Some((data_va, tw, th, xfmt, byte_len)) = resolve_guest_d3d_texture(mem, tex_va) else {
+            continue;
+        };
+        let mut raw = vec![0u8; byte_len];
+        if mem.read_bytes(data_va, &mut raw).is_err() {
+            continue;
+        }
+        let palette_opt: Option<[[u8; 4]; 256]> = if xfmt == XboxTexFormat::P8 {
+            let pal_va = st.bound_palettes[stage];
+            let pal_data_va = if pal_va != 0 {
+                mem.read_u32(pal_va.wrapping_add(4)).unwrap_or(0)
+            } else {
+                0
+            };
+            if pal_data_va != 0 {
+                let mut pbuf = [0u8; 1024];
+                if mem.read_bytes(pal_data_va, &mut pbuf).is_ok() {
+                    let mut pal = [[0u8; 4]; 256];
+                    for (i, slot) in pal.iter_mut().enumerate() {
+                        let o = i * 4;
+                        *slot = [pbuf[o], pbuf[o + 1], pbuf[o + 2], pbuf[o + 3]];
+                    }
+                    Some(pal)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Ok(tid) = bridge.upload_or_get_guest_texture(
+            gpu,
+            data_va,
+            tw,
+            th,
+            xfmt,
+            &raw,
+            palette_opt.as_ref(),
+        ) {
+            out.push(tid);
+        }
+    }
+    out
 }
 
 fn resolve_guest_d3d_texture(
@@ -145,18 +239,21 @@ pub fn register(table: &mut DispatchTable, ctx: Arc<D3d8Context>) {
                         let prim = d3d_primitive_to_xbox(prim_type);
                         let vs_wgsl = default_vs_wgsl(&st);
                         let fs_wgsl = default_fs_wgsl(&st);
+                        let uniforms = build_fixed_vertex_uniforms(&st);
+                        let layout = vertex_layout_from_fvf(st.active_vertex_shader, stride);
                         let rs_key = build_render_state_key(&st, PrimitiveTopology::TriangleList);
                         let mut bridge = c.bridge.lock().unwrap();
                         let mut gpu = c.gpu.lock().unwrap();
+                        let textures = resolve_bound_textures(mem, &st, &mut bridge, &mut *gpu);
                         bridge.submit_3d_batch(
                             &mut *gpu,
                             prim,
                             &vbytes,
-                            layout_for_stride(stride),
+                            layout,
                             None,
                             vertex_count,
-                            &[],
-                            &[],
+                            &textures,
+                            &uniforms,
                             &vs_wgsl,
                             &fs_wgsl,
                             &rs_key,
@@ -217,18 +314,21 @@ pub fn register(table: &mut DispatchTable, ctx: Arc<D3d8Context>) {
                         let prim = d3d_primitive_to_xbox(prim_type);
                         let vs_wgsl = default_vs_wgsl(&st);
                         let fs_wgsl = default_fs_wgsl(&st);
+                        let uniforms = build_fixed_vertex_uniforms(&st);
+                        let layout = vertex_layout_from_fvf(st.active_vertex_shader, stride);
                         let rs_key = build_render_state_key(&st, PrimitiveTopology::TriangleList);
                         let mut bridge = c.bridge.lock().unwrap();
                         let mut gpu = c.gpu.lock().unwrap();
+                        let textures = resolve_bound_textures(mem, &st, &mut bridge, &mut *gpu);
                         bridge.submit_3d_batch(
                             &mut *gpu,
                             prim,
                             &vbytes,
-                            layout_for_stride(stride),
+                            layout,
                             Some(&indices),
                             vertex_count,
-                            &[],
-                            &[],
+                            &textures,
+                            &uniforms,
                             &vs_wgsl,
                             &fs_wgsl,
                             &rs_key,
@@ -368,15 +468,18 @@ pub fn register(table: &mut DispatchTable, ctx: Arc<D3d8Context>) {
                     } else {
                         let vs_wgsl = default_vs_wgsl(&st);
                         let fs_wgsl = default_fs_wgsl(&st);
+                        let uniforms = build_fixed_vertex_uniforms(&st);
+                        let layout = vertex_layout_from_fvf(st.active_vertex_shader, stride);
+                        let textures = resolve_bound_textures(mem, &st, &mut bridge, &mut *gpu);
                         bridge.submit_3d_batch(
                             &mut *gpu,
                             prim,
                             &vbytes,
-                            layout_for_stride(stride),
+                            layout,
                             None,
                             vertex_count,
-                            &[],
-                            &[],
+                            &textures,
+                            &uniforms,
                             &vs_wgsl,
                             &fs_wgsl,
                             &rs_key,
@@ -417,18 +520,21 @@ pub fn register(table: &mut DispatchTable, ctx: Arc<D3d8Context>) {
                     let prim = d3d_primitive_to_xbox(prim_type);
                     let vs_wgsl = default_vs_wgsl(&st);
                     let fs_wgsl = default_fs_wgsl(&st);
+                    let uniforms = build_fixed_vertex_uniforms(&st);
+                    let layout = vertex_layout_from_fvf(st.active_vertex_shader, stride);
                     let rs_key = build_render_state_key(&st, PrimitiveTopology::TriangleList);
                     let mut bridge = c.bridge.lock().unwrap();
                     let mut gpu = c.gpu.lock().unwrap();
+                    let textures = resolve_bound_textures(mem, &st, &mut bridge, &mut *gpu);
                     bridge.submit_3d_batch(
                         &mut *gpu,
                         prim,
                         &vbytes,
-                        layout_for_stride(stride),
+                        layout,
                         Some(&indices),
                         num_vertices,
-                        &[],
-                        &[],
+                        &textures,
+                        &uniforms,
                         &vs_wgsl,
                         &fs_wgsl,
                         &rs_key,
@@ -439,5 +545,40 @@ pub fn register(table: &mut DispatchTable, ctx: Arc<D3d8Context>) {
                 Ok(())
             }),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vertex_layout_from_fvf_maps_position_normal_color_uv() {
+        // D3DFVF_XYZ (0x02) | D3DFVF_NORMAL (0x10) | D3DFVF_DIFFUSE (0x40) | D3DFVF_TEX1 (0x100)
+        let layout = vertex_layout_from_fvf(0x0152, 36);
+        assert_eq!(layout.stride, 36);
+        assert_eq!(layout.attributes.len(), 4);
+        assert_eq!((layout.attributes[0].location, layout.attributes[0].offset, layout.attributes[0].format), (0, 0, VertexFormat::Float3));
+        assert_eq!((layout.attributes[1].location, layout.attributes[1].offset, layout.attributes[1].format), (1, 12, VertexFormat::Float3));
+        assert_eq!((layout.attributes[2].location, layout.attributes[2].offset, layout.attributes[2].format), (2, 24, VertexFormat::Unorm8x4));
+        assert_eq!((layout.attributes[3].location, layout.attributes[3].offset, layout.attributes[3].format), (3, 28, VertexFormat::Float2));
+    }
+
+    #[test]
+    fn fixed_vertex_uniforms_packs_208_bytes_with_mvp() {
+        let mut st = crate::D3d8HleState::new();
+        // Translate world by (3, 4, 5) in row-major D3D layout (row 3).
+        st.transforms[2][12] = 3.0;
+        st.transforms[2][13] = 4.0;
+        st.transforms[2][14] = 5.0;
+        let bytes = build_fixed_vertex_uniforms(&st);
+        assert_eq!(bytes.len(), 208);
+        // WGSL column-major puts translation in col 3 (floats 12, 13, 14).
+        let read_f32 = |idx: usize| {
+            f32::from_le_bytes(bytes[idx * 4..idx * 4 + 4].try_into().unwrap())
+        };
+        assert!((read_f32(12) - 3.0).abs() < 1e-5);
+        assert!((read_f32(13) - 4.0).abs() < 1e-5);
+        assert!((read_f32(14) - 5.0).abs() < 1e-5);
     }
 }
