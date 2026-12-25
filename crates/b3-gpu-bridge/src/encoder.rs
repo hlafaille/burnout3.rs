@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use b3_platform::gpu::{
-    BlendFactor, CompareOp, CullMode, DrawCall, GpuDevice, PipelineDesc, PipelineId,
+    BlendFactor, BufferId, CompareOp, CullMode, DrawCall, GpuDevice, PipelineDesc, PipelineId,
     PrimitiveTopology, ShaderId, ShaderStage, TextureDesc, TextureFormat, TextureId,
     VertexAttribute, VertexFormat, VertexLayout,
 };
@@ -323,6 +323,7 @@ pub struct GpuBridge {
     slot_textures: HashMap<(u32, u32, u32, XboxTexFormat, usize), (GuestTextureKey, TextureId)>,
     shaders: HashMap<(ShaderStage, u64), ShaderId>,
     pipelines: HashMap<PipelineCacheKey, PipelineId>,
+    transient_buffers: Vec<BufferId>,
 }
 
 impl GpuBridge {
@@ -335,6 +336,7 @@ impl GpuBridge {
             slot_textures: HashMap::new(),
             shaders: HashMap::new(),
             pipelines: HashMap::new(),
+            transient_buffers: Vec::new(),
         }
     }
 
@@ -440,9 +442,12 @@ impl GpuBridge {
         }
     }
 
-    /// Present the completed frame.
+    /// Present the completed frame and release transient per-frame vertex/index buffers.
     pub fn present(&mut self, gpu: &mut dyn GpuDevice) {
         gpu.present();
+        for id in self.transient_buffers.drain(..) {
+            gpu.destroy_buffer(id);
+        }
     }
 
     fn get_or_create_shader(
@@ -544,10 +549,12 @@ impl GpuBridge {
         let vb_bytes = bytemuck::cast_slice(&gpu_verts);
         let vb = gpu.create_buffer(vb_bytes.len());
         gpu.upload_buffer_data(vb, 0, vb_bytes);
+        self.transient_buffers.push(vb);
 
         let ib_bytes = bytemuck::cast_slice(&expanded_indices);
         let ib = gpu.create_buffer(ib_bytes.len());
         gpu.upload_buffer_data(ib, 0, ib_bytes);
+        self.transient_buffers.push(ib);
 
         let call = DrawCall {
             pipeline,
@@ -598,10 +605,12 @@ impl GpuBridge {
 
         let vb = gpu.create_buffer(vertex_bytes.len());
         gpu.upload_buffer_data(vb, 0, vertex_bytes);
+        self.transient_buffers.push(vb);
 
         let ib_bytes = bytemuck::cast_slice(&expanded_indices);
         let ib = gpu.create_buffer(ib_bytes.len());
         gpu.upload_buffer_data(ib, 0, ib_bytes);
+        self.transient_buffers.push(ib);
 
         let call = DrawCall {
             pipeline,

@@ -17,8 +17,8 @@ use sdl3::gpu::{
     CompareOp as SdlCompareOp, CullMode as SdlCullMode, Device, GraphicsPipeline, IndexElementSize,
     PrimitiveType, SampleCount, Sampler, SamplerCreateInfo, Shader, ShaderFormat,
     ShaderStage as SdlShaderStage, Texture, TextureCreateInfo, TextureFormat as SdlTextureFormat,
-    TextureRegion, TextureTransferInfo, TextureType, TextureUsage, TransferBufferLocation,
-    TransferBufferUsage, VertexElementFormat,
+    TextureRegion, TextureTransferInfo, TextureType, TextureUsage, TransferBuffer,
+    TransferBufferLocation, TransferBufferUsage, VertexElementFormat,
 };
 use sdl3::video::Window;
 
@@ -73,6 +73,7 @@ pub struct Sdl3GpuDevice {
     pending_texture_uploads: Vec<PendingTextureUpload>,
     pending_buffer_uploads: Vec<PendingBufferUpload>,
     pending_draws: Vec<DrawCall>,
+    upload_xfer: Option<(u32, TransferBuffer)>,
     clear_color: [f32; 4],
     clear_depth: f32,
     clear_stencil: u8,
@@ -133,6 +134,7 @@ impl Sdl3GpuDevice {
             pending_texture_uploads: Vec::new(),
             pending_buffer_uploads: Vec::new(),
             pending_draws: Vec::new(),
+            upload_xfer: None,
             clear_color: [0.0, 0.0, 0.0, 1.0],
             clear_depth: 1.0,
             clear_stencil: 0,
@@ -540,79 +542,120 @@ impl GpuDevice for Sdl3GpuDevice {
             && !self.window_raw.is_null()
             && let Ok(cmd) = dev.acquire_command_buffer()
         {
-            // 1. Copy pass: upload staged textures and buffers via SDL_GPUTransferBuffer.
+            // 1. Copy pass: pack all staged buffer & texture uploads into one reusable TransferBuffer.
             if !tex_uploads.is_empty() || !buf_uploads.is_empty() {
-                if let Ok(copy_pass) = dev.begin_copy_pass(&cmd) {
-                    for upload in &buf_uploads {
-                        let Some(buf_rec) = self.buffers.get(&upload.buffer_id) else {
-                            continue;
-                        };
-                        let Some(dst_buf) = buf_rec.handle.as_ref() else {
-                            continue;
-                        };
-                        let len = upload.data.len().min(buf_rec.size.saturating_sub(upload.offset as usize));
-                        if len == 0 {
-                            continue;
-                        }
-                        if let Ok(xfer) = dev
+                let mut total_bytes: u32 = 0;
+                let mut buf_plan: Vec<(usize, u32, u32)> = Vec::with_capacity(buf_uploads.len());
+                for (i, upload) in buf_uploads.iter().enumerate() {
+                    let Some(buf_rec) = self.buffers.get(&upload.buffer_id) else {
+                        continue;
+                    };
+                    if buf_rec.handle.is_none() {
+                        continue;
+                    }
+                    let len = upload
+                        .data
+                        .len()
+                        .min(buf_rec.size.saturating_sub(upload.offset as usize));
+                    if len == 0 {
+                        continue;
+                    }
+                    let off = (total_bytes + 15) & !15;
+                    total_bytes = off.saturating_add(len as u32);
+                    buf_plan.push((i, off, len as u32));
+                }
+                let mut tex_plan: Vec<(usize, u32, u32, u32, u32)> =
+                    Vec::with_capacity(tex_uploads.len());
+                for (i, upload) in tex_uploads.iter().enumerate() {
+                    let Some(tex_rec) = self.textures.get(&upload.texture_id) else {
+                        continue;
+                    };
+                    if tex_rec.handle.is_none() || upload.data.is_empty() {
+                        continue;
+                    }
+                    let w = (tex_rec.desc.width >> upload.mip_level).max(1);
+                    let h = (tex_rec.desc.height >> upload.mip_level).max(1);
+                    let len = upload.data.len() as u32;
+                    let off = (total_bytes + 15) & !15;
+                    total_bytes = off.saturating_add(len);
+                    tex_plan.push((i, off, len, w, h));
+                }
+
+                if total_bytes > 0 {
+                    let need_realloc = self
+                        .upload_xfer
+                        .as_ref()
+                        .is_none_or(|(cap, _)| *cap < total_bytes);
+                    if need_realloc {
+                        let new_cap = total_bytes.max(2 * 1024 * 1024).next_power_of_two();
+                        self.upload_xfer = dev
                             .create_transfer_buffer()
                             .with_usage(TransferBufferUsage::UPLOAD)
-                            .with_size(len as u32)
+                            .with_size(new_cap)
                             .build()
-                        {
-                            let mut map = xfer.map::<u8>(dev, false);
-                            map.mem_mut()[..len].copy_from_slice(&upload.data[..len]);
-                            map.unmap();
-                            copy_pass.upload_to_gpu_buffer(
-                                TransferBufferLocation::new()
-                                    .with_transfer_buffer(&xfer)
-                                    .with_offset(0),
-                                BufferRegion::new()
-                                    .with_buffer(dst_buf)
-                                    .with_offset(upload.offset)
-                                    .with_size(len as u32),
-                                false,
-                            );
-                        }
+                            .ok()
+                            .map(|tb| (new_cap, tb));
                     }
 
-                    for upload in &tex_uploads {
-                        let Some(tex_rec) = self.textures.get(&upload.texture_id) else {
-                            continue;
-                        };
-                        let Some(dst_tex) = tex_rec.handle.as_ref() else {
-                            continue;
-                        };
-                        let w = (tex_rec.desc.width >> upload.mip_level).max(1);
-                        let h = (tex_rec.desc.height >> upload.mip_level).max(1);
-                        let len = upload.data.len();
-                        if len == 0 {
-                            continue;
-                        }
-                        if let Ok(xfer) = dev
-                            .create_transfer_buffer()
-                            .with_usage(TransferBufferUsage::UPLOAD)
-                            .with_size(len as u32)
-                            .build()
+                    if let Some((_, ref xfer)) = self.upload_xfer
+                        && let Ok(copy_pass) = dev.begin_copy_pass(&cmd)
+                    {
                         {
-                            let mut map = xfer.map::<u8>(dev, false);
-                            map.mem_mut()[..len].copy_from_slice(&upload.data[..len]);
+                            let mut map = xfer.map::<u8>(dev, true);
+                            let dst = map.mem_mut();
+                            for &(i, off, len) in &buf_plan {
+                                let o = off as usize;
+                                let l = len as usize;
+                                dst[o..o + l].copy_from_slice(&buf_uploads[i].data[..l]);
+                            }
+                            for &(i, off, len, _, _) in &tex_plan {
+                                let o = off as usize;
+                                let l = len as usize;
+                                dst[o..o + l].copy_from_slice(&tex_uploads[i].data[..l]);
+                            }
                             map.unmap();
-                            copy_pass.upload_to_gpu_texture(
-                                TextureTransferInfo::new()
-                                    .with_transfer_buffer(&xfer)
-                                    .with_offset(0),
-                                TextureRegion::new()
-                                    .with_texture(dst_tex)
-                                    .with_mip_level(upload.mip_level)
-                                    .with_width(w)
-                                    .with_height(h)
-                                    .with_depth(1),
-                                false,
-                            );
                         }
+
+                        for &(i, off, len) in &buf_plan {
+                            let upload = &buf_uploads[i];
+                            if let Some(dst_buf) =
+                                self.buffers.get(&upload.buffer_id).and_then(|r| r.handle.as_ref())
+                            {
+                                copy_pass.upload_to_gpu_buffer(
+                                    TransferBufferLocation::new()
+                                        .with_transfer_buffer(xfer)
+                                        .with_offset(off),
+                                    BufferRegion::new()
+                                        .with_buffer(dst_buf)
+                                        .with_offset(upload.offset)
+                                        .with_size(len),
+                                    false,
+                                );
+                            }
+                        }
+
+                        for &(i, off, _len, w, h) in &tex_plan {
+                            let upload = &tex_uploads[i];
+                            if let Some(dst_tex) =
+                                self.textures.get(&upload.texture_id).and_then(|r| r.handle.as_ref())
+                            {
+                                copy_pass.upload_to_gpu_texture(
+                                    TextureTransferInfo::new()
+                                        .with_transfer_buffer(xfer)
+                                        .with_offset(off),
+                                    TextureRegion::new()
+                                        .with_texture(dst_tex)
+                                        .with_mip_level(upload.mip_level)
+                                        .with_width(w)
+                                        .with_height(h)
+                                        .with_depth(1),
+                                    false,
+                                );
+                            }
+                        }
+
+                        dev.end_copy_pass(copy_pass);
                     }
-                    dev.end_copy_pass(copy_pass);
                 }
             }
 
