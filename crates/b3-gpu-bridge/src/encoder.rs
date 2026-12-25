@@ -1,11 +1,11 @@
 //! Stateful GPU draw encoder, primitive topology converter, and resource/pipeline cache.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use b3_platform::gpu::{
-    BlendFactor, BufferId, CompareOp, CullMode, DrawCall, GpuDevice, PipelineDesc, PipelineId,
-    PrimitiveTopology, ShaderId, ShaderStage, TextureDesc, TextureFormat, TextureId,
-    VertexAttribute, VertexFormat, VertexLayout,
+    BlendFactor, BufferId, ColorTarget, CompareOp, CullMode, DrawCall, GpuDevice, PipelineDesc,
+    PipelineId, PrimitiveTopology, SamplerDesc, ShaderId, ShaderStage, TextureDesc, TextureFormat,
+    TextureId, VertexAttribute, VertexFormat, VertexLayout,
 };
 use bytemuck::{Pod, Zeroable};
 
@@ -167,6 +167,38 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
     fnv1a_update(FNV_OFFSET, bytes)
 }
 
+/// A translated shader and its cache key. Meshes that share a program
+/// reuse the source and never hash the entire WGSL string at draw time.
+#[derive(Clone)]
+pub struct CachedShader {
+    source: std::sync::Arc<str>,
+    hash: u64,
+}
+
+impl From<String> for CachedShader {
+    fn from(source: String) -> Self {
+        Self {
+            hash: fnv1a_64(source.as_bytes()),
+            source: source.into(),
+        }
+    }
+}
+
+impl AsRef<str> for CachedShader {
+    fn as_ref(&self) -> &str {
+        &self.source
+    }
+}
+
+/// Shader programs, constants and matching texture/sampler pairs for one draw.
+pub struct DrawMaterial {
+    pub vs_wgsl: CachedShader,
+    pub fs_wgsl: CachedShader,
+    pub textures: Vec<TextureId>,
+    pub samplers: Vec<SamplerDesc>,
+    pub uniforms: Vec<u8>,
+}
+
 fn hash_texture_content(
     width: u32,
     height: u32,
@@ -184,7 +216,7 @@ fn hash_texture_content(
     // Hash 8-byte words directly (much faster than byte-by-byte in unoptimized builds).
     // For large streaming textures (> 64 KiB, e.g. 640x480 XMV frames), sample strided
     // 8-byte words plus head/middle/tail so per-frame hashing stays sub-millisecond.
-    if src.len() > 65_536 {
+    if src.len() > SNAPSHOT_LIMIT {
         let step = (src.len() / 256).max(8) & !7;
         let mut off = 0usize;
         while off + 8 <= src.len() {
@@ -198,13 +230,13 @@ fn hash_texture_content(
         h ^= word;
         h = h.wrapping_mul(FNV_PRIME);
     } else {
-        let mut chunks = src.chunks_exact(8);
-        for chunk in &mut chunks {
-            let word = u64::from_le_bytes(chunk.try_into().unwrap());
+        let (chunks, tail) = src.as_chunks::<8>();
+        for &chunk in chunks {
+            let word = u64::from_le_bytes(chunk);
             h ^= word;
             h = h.wrapping_mul(FNV_PRIME);
         }
-        h = fnv1a_update(h, chunks.remainder());
+        h = fnv1a_update(h, tail);
     }
 
     if let Some(pal) = palette_bgra {
@@ -315,12 +347,56 @@ fn im2d_combiner_state(textured: bool) -> CombinerState {
     }
 }
 
+/// Identifies the pixels shared by surface and texture views.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct GuestSurface {
+    pub data: u32,
+    pub width: u32,
+    pub height: u32,
+    pub cube: bool,
+}
+
+impl GuestSurface {
+    pub fn flat(data: u32, width: u32, height: u32) -> Self {
+        Self {
+            data,
+            width,
+            height,
+            cube: false,
+        }
+    }
+}
+
+/// Small texture chains are rebound for individual meshes in every camera
+/// pass. Comparing their original bytes avoids a serial hash on every bind.
+/// Streaming video and larger chains keep only the existing content key.
+const SNAPSHOT_LIMIT: usize = 64 * 1024;
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+struct TextureSlot {
+    guest_va: u32,
+    width: u32,
+    height: u32,
+    format: XboxTexFormat,
+    byte_len: usize,
+}
+
+struct CachedTexture {
+    key: GuestTextureKey,
+    id: TextureId,
+    snapshot: Option<Vec<u8>>,
+}
+
 /// Stateful bridge translating Xbox guest textures, topologies, and draws into [`GpuDevice`] commands.
 pub struct GpuBridge {
     width: u32,
     height: u32,
-    textures: HashMap<GuestTextureKey, TextureId>,
-    slot_textures: HashMap<(u32, u32, u32, XboxTexFormat, usize), (GuestTextureKey, TextureId)>,
+    textures: HashMap<TextureSlot, Vec<CachedTexture>>,
+    queued_textures: HashSet<TextureId>,
+    retired_textures: Vec<TextureId>,
+    render_targets: HashMap<GuestSurface, TextureId>,
+    active_target: Option<(GuestSurface, u32)>,
+    display_surface: Option<GuestSurface>,
     shaders: HashMap<(ShaderStage, u64), ShaderId>,
     pipelines: HashMap<PipelineCacheKey, PipelineId>,
     transient_buffers: Vec<BufferId>,
@@ -333,16 +409,86 @@ impl GpuBridge {
             width,
             height,
             textures: HashMap::new(),
-            slot_textures: HashMap::new(),
+            queued_textures: HashSet::new(),
+            retired_textures: Vec::new(),
+            render_targets: HashMap::new(),
+            active_target: None,
+            display_surface: None,
             shaders: HashMap::new(),
             pipelines: HashMap::new(),
             transient_buffers: Vec::new(),
         }
     }
 
-    /// Decode and upload an Xbox guest texture if not already cached under its guest range and content hash.
-    /// Reuses the existing GPU texture in-place when dynamic content (e.g. XMV video frames) updates at
-    /// the same `(guest_va, width, height, fmt, byte_len)` slot instead of leaking new GPU textures.
+    /// Pixel coordinates in immediate and pretransformed draws are relative
+    /// to the current surface, which may be smaller than the display.
+    pub fn target_size(&self) -> (u32, u32) {
+        self.active_target
+            .map_or((self.width, self.height), |(s, _)| (s.width, s.height))
+    }
+
+    /// NV097_SET_SURFACE_COLOR_OFFSET can switch between scratch surfaces
+    /// without rebinding the device's render target or changing its dimensions.
+    pub fn set_color_offset(&mut self, gpu: &mut dyn GpuDevice, data: u32) {
+        if let Some((surface, _)) = self.active_target
+            && !surface.cube
+            && data != 0
+        {
+            self.set_render_target(gpu, Some((GuestSurface { data, ..surface }, 0)));
+        }
+    }
+
+    /// Keep a composited guest back buffer sampleable until the frame ends.
+    /// The display itself can only be used as a destination.
+    pub fn begin_display_surface(&mut self, gpu: &mut dyn GpuDevice, surface: GuestSurface) {
+        self.display_surface = Some(surface);
+        self.set_render_target(gpu, None);
+    }
+
+    /// All six face surfaces of a cube share one sampleable GPU texture.
+    pub fn set_render_target(
+        &mut self,
+        gpu: &mut dyn GpuDevice,
+        target: Option<(GuestSurface, u32)>,
+    ) {
+        let target = target.or_else(|| self.display_surface.map(|surface| (surface, 0)));
+        if target == self.active_target {
+            return;
+        }
+        let binding = target.map(|(surface, layer)| {
+            let texture = *self.render_targets.entry(surface).or_insert_with(|| {
+                gpu.create_texture(TextureDesc {
+                    width: surface.width,
+                    height: surface.height,
+                    format: if surface.cube {
+                        TextureFormat::DisplayCube
+                    } else {
+                        TextureFormat::DisplayColor
+                    },
+                    mip_levels: 1,
+                })
+            });
+            ColorTarget { texture, layer }
+        });
+        gpu.set_render_target(binding);
+        self.active_target = target;
+    }
+
+    /// A prior pass may have written the pixels only on the GPU. Resolve its
+    /// color texture before reading guest memory, except for the active target.
+    pub fn sample_render_target(&self, surface: GuestSurface) -> Option<TextureId> {
+        if self
+            .active_target
+            .is_some_and(|(active, _)| active == surface)
+        {
+            return None;
+        }
+        self.render_targets.get(&surface).copied()
+    }
+
+    /// Decode and cache one guest texture level. Dynamic uploads can reuse
+    /// a texture in place after the last draw using its old contents has
+    /// been presented.
     #[allow(clippy::too_many_arguments)]
     pub fn upload_or_get_guest_texture(
         &mut self,
@@ -354,36 +500,111 @@ impl GpuBridge {
         src: &[u8],
         palette_bgra: Option<&[[u8; 4]; 256]>,
     ) -> Result<TextureId, TexDecodeError> {
+        self.upload_guest_mips(gpu, guest_va, width, height, fmt, 1, src, palette_bgra)
+    }
+
+    /// Decode a complete guest mip chain on a cache miss. The rest of the
+    /// chain follows the base level in the same allocation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upload_guest_mips(
+        &mut self,
+        gpu: &mut dyn GpuDevice,
+        guest_va: u32,
+        width: u32,
+        height: u32,
+        fmt: XboxTexFormat,
+        levels: u32,
+        src: &[u8],
+        palette_bgra: Option<&[[u8; 4]; 256]>,
+    ) -> Result<TextureId, TexDecodeError> {
+        if width == 0 || height == 0 || levels == 0 || levels > width.max(height).ilog2() + 1 {
+            return Err(TexDecodeError::InvalidDimensions { width, height });
+        }
+        if let Some(id) = self.sample_render_target(GuestSurface::flat(guest_va, width, height)) {
+            return Ok(id);
+        }
+        let expected = (0..levels)
+            .map(|level| fmt.level_size((width >> level).max(1), (height >> level).max(1)))
+            .sum::<usize>();
+        let src = src.get(..expected).ok_or(TexDecodeError::BufferTooSmall {
+            expected,
+            actual: src.len(),
+        })?;
+        let slot = TextureSlot {
+            guest_va,
+            width,
+            height,
+            format: fmt,
+            byte_len: src.len(),
+        };
+        let cached = self
+            .textures
+            .get(&slot)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let palette = palette_bgra.map_or(&[][..], |p| p.as_flattened());
+        for entry in cached {
+            if let Some(bytes) = &entry.snapshot {
+                let (image, colors) = bytes.split_at(src.len());
+                if colors == palette && image == src {
+                    return Ok(entry.id);
+                }
+            }
+        }
         let content_hash = hash_texture_content(width, height, fmt, src, palette_bgra);
         let key = GuestTextureKey {
             guest_va,
             byte_len: src.len(),
             content_hash,
         };
-        if let Some(&id) = self.textures.get(&key) {
-            return Ok(id);
+        if let Some(entry) = cached
+            .iter()
+            .find(|entry| entry.snapshot.is_none() && entry.key == key)
+        {
+            return Ok(entry.id);
         }
 
-        let rgba = decode_xbox_texture_to_rgba8(src, width, height, fmt, palette_bgra)?;
-        let slot_key = (guest_va, width, height, fmt, src.len());
-        if let Some((old_key, existing_id)) = self.slot_textures.get_mut(&slot_key) {
-            let id = *existing_id;
-            self.textures.remove(old_key);
-            *old_key = key.clone();
-            gpu.upload_texture_data(id, 0, &rgba);
-            self.textures.insert(key, id);
-            return Ok(id);
+        // Validate every slice before modifying a cached texture.
+        let mut offset = 0;
+        let mut decoded = Vec::with_capacity(levels as usize);
+        for level in 0..levels {
+            let w = (width >> level).max(1);
+            let h = (height >> level).max(1);
+            let end = offset + fmt.level_size(w, h);
+            let data = &src[offset..end];
+            decoded.push(decode_xbox_texture_to_rgba8(data, w, h, fmt, palette_bgra)?);
+            offset = end;
         }
-
-        let id = gpu.create_texture(TextureDesc {
-            width,
-            height,
-            format: TextureFormat::Rgba8Unorm,
-            mip_levels: 1,
+        // All uploads precede the render passes. A second palette for a car
+        // must not recolor earlier draws using the same P8 indices. Recycle
+        // slots after present, bounded by the peak simultaneous versions.
+        let reuse = cached
+            .iter()
+            .position(|v| !self.queued_textures.contains(&v.id));
+        let id = reuse.map(|i| cached[i].id).unwrap_or_else(|| {
+            gpu.create_texture(TextureDesc {
+                width,
+                height,
+                format: TextureFormat::Rgba8Unorm,
+                mip_levels: levels,
+            })
         });
-        gpu.upload_texture_data(id, 0, &rgba);
-        self.slot_textures.insert(slot_key, (key.clone(), id));
-        self.textures.insert(key, id);
+        let snapshot = (src.len() <= SNAPSHOT_LIMIT).then(|| {
+            let mut bytes = Vec::with_capacity(src.len() + palette.len());
+            bytes.extend_from_slice(src);
+            bytes.extend_from_slice(palette);
+            bytes
+        });
+        for (level, rgba) in decoded.iter().enumerate() {
+            gpu.upload_texture_data(id, level as u32, rgba);
+        }
+        let entry = CachedTexture { key, id, snapshot };
+        let versions = self.textures.entry(slot).or_default();
+        if let Some(i) = reuse {
+            versions[i] = entry;
+        } else {
+            versions.push(entry);
+        }
         Ok(id)
     }
 
@@ -396,31 +617,42 @@ impl GpuBridge {
         let range_end = range_start.saturating_add(len as u64);
 
         let mut evicted = Vec::new();
-        self.textures.retain(|key, &mut tex_id| {
-            let tex_start = u64::from(key.guest_va);
-            let tex_end = tex_start.saturating_add(key.byte_len as u64);
-            let overlaps = tex_start < range_end && range_start < tex_end;
-            if overlaps {
-                evicted.push(tex_id);
-                false
-            } else {
-                true
+        self.textures.retain(|slot, versions| {
+            let start = u64::from(slot.guest_va);
+            let end = start.saturating_add(slot.byte_len as u64);
+            if start < range_end && range_start < end {
+                evicted.extend(versions.iter().map(|v| v.id));
+                return false;
             }
+            true
         });
-        self.slot_textures.retain(|&(va, _, _, _, blen), _| {
-            let tex_start = u64::from(va);
-            let tex_end = tex_start.saturating_add(blen as u64);
-            !(tex_start < range_end && range_start < tex_end)
+
+        self.render_targets.retain(|&key, &mut id| {
+            let start = u64::from(key.data);
+            let layers = if key.cube { 6 } else { 1 };
+            let end = start + u64::from(key.width) * u64::from(key.height) * 4 * layers;
+            if start < range_end
+                && range_start < end
+                && self.active_target.is_none_or(|(active, _)| active != key)
+            {
+                evicted.push(id);
+                return false;
+            }
+            true
         });
 
         for tex_id in evicted {
-            gpu.destroy_texture(tex_id);
+            if self.queued_textures.contains(&tex_id) {
+                self.retired_textures.push(tex_id);
+            } else {
+                gpu.destroy_texture(tex_id);
+            }
         }
     }
 
     /// Number of currently cached guest textures.
     pub fn cached_texture_count(&self) -> usize {
-        self.textures.len()
+        self.textures.values().map(Vec::len).sum()
     }
 
     /// Number of currently cached graphics pipelines.
@@ -444,7 +676,52 @@ impl GpuBridge {
 
     /// Present the completed frame and release transient per-frame vertex/index buffers.
     pub fn present(&mut self, gpu: &mut dyn GpuDevice) {
+        self.present_with_viewport(gpu, [0., 0., self.width as f32, self.height as f32, 0., 1.]);
+    }
+
+    /// A guest viewport can be inset for the HUD. Copy the complete display
+    /// image at the native aspect ratio and keep the guest viewport intact.
+    pub fn present_with_viewport(&mut self, gpu: &mut dyn GpuDevice, viewport: [f32; 6]) {
+        if let Some(surface) = self.display_surface.take() {
+            self.set_render_target(gpu, None);
+            if let Some(texture) = self.sample_render_target(surface) {
+                let vertices = [[0., 0.], [1., 0.], [1., 1.], [0., 1.]].map(|[u, v]| Im2dVertex {
+                    x: u * self.width as f32,
+                    y: v * self.height as f32,
+                    z: 0.,
+                    rhw: 1.,
+                    color: u32::MAX,
+                    u,
+                    v,
+                });
+                let state = RenderStateKey {
+                    cull: CullMode::None,
+                    depth_test: false,
+                    depth_write: false,
+                    depth_op: CompareOp::Always,
+                    blend_enabled: false,
+                    src_blend: BlendFactor::One,
+                    dst_blend: BlendFactor::Zero,
+                    topology: PrimitiveTopology::TriangleList,
+                };
+                gpu.set_viewport(0., 0., self.width as f32, self.height as f32, 0., 1.);
+                self.submit_im2d(
+                    gpu,
+                    XboxPrimitiveType::QuadList,
+                    &vertices,
+                    None,
+                    Some(texture),
+                    &state,
+                );
+                let [x, y, w, h, min, max] = viewport;
+                gpu.set_viewport(x, y, w, h, min, max);
+            }
+        }
         gpu.present();
+        self.queued_textures.clear();
+        for id in self.retired_textures.drain(..) {
+            gpu.destroy_texture(id);
+        }
         for id in self.transient_buffers.drain(..) {
             gpu.destroy_buffer(id);
         }
@@ -455,8 +732,9 @@ impl GpuBridge {
         gpu: &mut dyn GpuDevice,
         stage: ShaderStage,
         wgsl: &str,
+        hash: u64,
     ) -> ShaderId {
-        let key = (stage, fnv1a_64(wgsl.as_bytes()));
+        let key = (stage, hash);
         if let Some(&id) = self.shaders.get(&key) {
             return id;
         }
@@ -522,8 +800,9 @@ impl GpuBridge {
             return;
         }
 
-        let w = self.width.max(1) as f32;
-        let h = self.height.max(1) as f32;
+        let (width, height) = self.target_size();
+        let w = width.max(1) as f32;
+        let h = height.max(1) as f32;
         let gpu_verts: Vec<GpuIm2dVertex> = verts
             .iter()
             .map(|v| {
@@ -537,9 +816,19 @@ impl GpuBridge {
             })
             .collect();
 
-        let vs = self.get_or_create_shader(gpu, ShaderStage::Vertex, IM2D_VERTEX_WGSL);
+        let vs = self.get_or_create_shader(
+            gpu,
+            ShaderStage::Vertex,
+            IM2D_VERTEX_WGSL,
+            fnv1a_64(IM2D_VERTEX_WGSL.as_bytes()),
+        );
         let fs_wgsl = build_fragment_wgsl(&im2d_combiner_state(texture.is_some()));
-        let fs = self.get_or_create_shader(gpu, ShaderStage::Fragment, &fs_wgsl);
+        let fs = self.get_or_create_shader(
+            gpu,
+            ShaderStage::Fragment,
+            &fs_wgsl,
+            fnv1a_64(fs_wgsl.as_bytes()),
+        );
 
         let mut effective_state = state.clone();
         effective_state.topology = out_topology;
@@ -561,12 +850,14 @@ impl GpuBridge {
             vertex_buffer: vb,
             index_buffer: Some(ib),
             textures: texture.into_iter().collect(),
+            samplers: Vec::new(),
             uniform_bytes: Vec::new(),
             vertex_count: verts.len() as u32,
             index_count: expanded_indices.len() as u32,
             first_vertex: 0,
             first_index: 0,
         };
+        self.queued_textures.extend(call.textures.iter().copied());
         gpu.draw(&call);
     }
 
@@ -587,6 +878,38 @@ impl GpuBridge {
         fs_wgsl: &str,
         state: &RenderStateKey,
     ) {
+        let material = DrawMaterial {
+            vs_wgsl: vs_wgsl.to_owned().into(),
+            fs_wgsl: fs_wgsl.to_owned().into(),
+            textures: textures.to_vec(),
+            samplers: Vec::new(),
+            uniforms: uniforms.to_vec(),
+        };
+        self.submit_material(
+            gpu,
+            prim,
+            vertex_bytes,
+            layout,
+            indices,
+            vertex_count,
+            material,
+            state,
+        );
+    }
+
+    /// Submit a mesh with the translated programs and stage bindings captured at draw time.
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_material(
+        &mut self,
+        gpu: &mut dyn GpuDevice,
+        prim: XboxPrimitiveType,
+        vertex_bytes: &[u8],
+        layout: VertexLayout,
+        indices: Option<&[u16]>,
+        vertex_count: u32,
+        material: DrawMaterial,
+        state: &RenderStateKey,
+    ) {
         if vertex_bytes.is_empty() || vertex_count == 0 {
             return;
         }
@@ -596,8 +919,18 @@ impl GpuBridge {
             return;
         }
 
-        let vs = self.get_or_create_shader(gpu, ShaderStage::Vertex, vs_wgsl);
-        let fs = self.get_or_create_shader(gpu, ShaderStage::Fragment, fs_wgsl);
+        let vs = self.get_or_create_shader(
+            gpu,
+            ShaderStage::Vertex,
+            material.vs_wgsl.as_ref(),
+            material.vs_wgsl.hash,
+        );
+        let fs = self.get_or_create_shader(
+            gpu,
+            ShaderStage::Fragment,
+            material.fs_wgsl.as_ref(),
+            material.fs_wgsl.hash,
+        );
 
         let mut effective_state = state.clone();
         effective_state.topology = out_topology;
@@ -616,13 +949,15 @@ impl GpuBridge {
             pipeline,
             vertex_buffer: vb,
             index_buffer: Some(ib),
-            textures: textures.to_vec(),
-            uniform_bytes: uniforms.to_vec(),
+            textures: material.textures,
+            samplers: material.samplers,
+            uniform_bytes: material.uniforms,
             vertex_count,
             index_count: expanded_indices.len() as u32,
             first_vertex: 0,
             first_index: 0,
         };
+        self.queued_textures.extend(call.textures.iter().copied());
         gpu.draw(&call);
     }
 }
@@ -636,6 +971,9 @@ mod tests {
     struct RecordingGpu {
         next_id: u64,
         created_textures: u32,
+        levels: Vec<u32>,
+        uploads: Vec<(TextureId, u32, usize, [u8; 4])>,
+        target: Option<ColorTarget>,
         destroyed_textures: Vec<TextureId>,
         created_shaders: u32,
         created_pipelines: u32,
@@ -657,11 +995,15 @@ mod tests {
         fn shader_format_cap(&self) -> ShaderFormatCap {
             ShaderFormatCap::SpirV
         }
-        fn create_texture(&mut self, _desc: TextureDesc) -> TextureId {
+        fn create_texture(&mut self, desc: TextureDesc) -> TextureId {
+            self.levels.push(desc.mip_levels);
             self.created_textures += 1;
             TextureId(self.alloc_id())
         }
-        fn upload_texture_data(&mut self, _id: TextureId, _mip_level: u32, _data: &[u8]) {}
+        fn upload_texture_data(&mut self, id: TextureId, mip_level: u32, data: &[u8]) {
+            self.uploads
+                .push((id, mip_level, data.len(), data[..4].try_into().unwrap()));
+        }
         fn destroy_texture(&mut self, id: TextureId) {
             self.destroyed_textures.push(id);
         }
@@ -685,6 +1027,9 @@ mod tests {
         fn create_pipeline(&mut self, _desc: PipelineDesc) -> PipelineId {
             self.created_pipelines += 1;
             PipelineId(self.alloc_id())
+        }
+        fn set_render_target(&mut self, target: Option<ColorTarget>) {
+            self.target = target;
         }
         fn clear_color(&mut self, rgba: [f32; 4]) {
             self.clears.push(rgba);
@@ -722,6 +1067,28 @@ mod tests {
             dst_blend: BlendFactor::Zero,
             topology: PrimitiveTopology::TriangleList,
         }
+    }
+
+    #[test]
+    fn display_sampling_keeps_the_previous_pass_and_presents_once() {
+        let mut bridge = GpuBridge::new(640, 480);
+        let mut gpu = RecordingGpu::default();
+        let display = GuestSurface::flat(0x1000, 640, 480);
+        let scratch = GuestSurface::flat(0x20_0000, 320, 240);
+        bridge.begin_display_surface(&mut gpu, display);
+        let texture = gpu.target.unwrap().texture;
+        assert_eq!(bridge.sample_render_target(display), None);
+        bridge.set_render_target(&mut gpu, Some((scratch, 0)));
+        assert_eq!(bridge.target_size(), (320, 240));
+        assert_eq!(bridge.sample_render_target(display), Some(texture));
+        bridge.set_render_target(&mut gpu, None);
+        assert_eq!(gpu.target.unwrap().texture, texture);
+        bridge.present(&mut gpu);
+        assert!(gpu.target.is_none());
+        assert_eq!(gpu.draws[0].textures, [texture]);
+        assert_eq!(gpu.draws[0].index_count, 6);
+        bridge.present(&mut gpu);
+        assert_eq!(gpu.draws.len(), 1);
     }
 
     #[test]
@@ -925,6 +1292,193 @@ mod tests {
         )
         .validate(&fs_col_mod)
         .expect("validate untextured fs");
+    }
+
+    #[test]
+    fn texture_views_sample_the_rendered_surface_after_switching_back() {
+        let mut gpu = RecordingGpu::default();
+        let mut bridge = GpuBridge::new(640, 480);
+        let sky = GuestSurface::flat(0x0300_0000, 64, 32);
+        bridge.set_render_target(&mut gpu, Some((sky, 0)));
+        let sky_id = gpu.target.unwrap().texture;
+        assert_eq!(bridge.sample_render_target(sky), None);
+        let vertex = Im2dVertex {
+            x: 64.0,
+            y: 32.0,
+            z: 0.0,
+            rhw: 1.0,
+            color: u32::MAX,
+            u: 1.0,
+            v: 1.0,
+        };
+        bridge.submit_im2d(
+            &mut gpu,
+            XboxPrimitiveType::QuadList,
+            &[vertex; 4],
+            None,
+            None,
+            &default_state(),
+        );
+        let vb = &gpu.buffers[&gpu.draws[0].vertex_buffer];
+        let v: &GpuIm2dVertex = bytemuck::from_bytes(&vb[..40]);
+        assert_eq!(v.position, [1.0, -1.0, 0.0, 1.0]);
+
+        bridge.set_render_target(&mut gpu, None);
+        assert_eq!(bridge.sample_render_target(sky), Some(sky_id));
+        assert_eq!(
+            bridge.sample_render_target(GuestSurface {
+                height: sky.height * 2,
+                ..sky
+            }),
+            None
+        );
+        let sample = |bridge: &mut GpuBridge, gpu: &mut RecordingGpu| {
+            bridge
+                .upload_or_get_guest_texture(
+                    gpu,
+                    sky.data,
+                    sky.width,
+                    sky.height,
+                    XboxTexFormat::A8R8G8B8,
+                    &[0; 64 * 32 * 4],
+                    None,
+                )
+                .unwrap()
+        };
+        assert_eq!(sample(&mut bridge, &mut gpu), sky_id);
+        assert_eq!(gpu.created_textures, 1);
+        bridge.invalidate_guest_range(&mut gpu, sky.data + 4, 4);
+        assert_eq!(gpu.destroyed_textures, [sky_id]);
+        assert_ne!(sample(&mut bridge, &mut gpu), sky_id);
+    }
+
+    #[test]
+    fn uploads_and_caches_each_compressed_level_down_to_one_texel() {
+        let mut gpu = RecordingGpu::default();
+        let mut bridge = GpuBridge::new(640, 480);
+        let mut data = Vec::new();
+        for color in [0xf800u16, 0x07e0, 0x001f] {
+            data.extend_from_slice(&color.to_le_bytes());
+            data.extend_from_slice(&[0; 6]);
+        }
+        let upload = |bridge: &mut GpuBridge, gpu: &mut RecordingGpu, levels, src: &[u8]| {
+            bridge.upload_guest_mips(
+                gpu,
+                0x0100_0000,
+                4,
+                4,
+                XboxTexFormat::Dxt1,
+                levels,
+                src,
+                None,
+            )
+        };
+        assert!(upload(&mut bridge, &mut gpu, 3, &data[..23]).is_err());
+        assert_eq!(gpu.created_textures, 0);
+        let id = upload(&mut bridge, &mut gpu, 3, &data).unwrap();
+        assert_eq!(gpu.levels, [3]);
+        assert_eq!(
+            gpu.uploads,
+            [
+                (id, 0, 64, [255, 0, 0, 255]),
+                (id, 1, 16, [0, 255, 0, 255]),
+                (id, 2, 4, [0, 0, 255, 255]),
+            ]
+        );
+        assert_eq!(upload(&mut bridge, &mut gpu, 3, &data).unwrap(), id);
+        assert_eq!(gpu.uploads.len(), 3);
+        assert_ne!(upload(&mut bridge, &mut gpu, 1, &data).unwrap(), id);
+        assert_eq!(gpu.levels, [3, 1]);
+        bridge.invalidate_guest_range(&mut gpu, 0x0100_0010, 8);
+        assert_eq!(gpu.destroyed_textures, [id]);
+        assert_eq!(bridge.cached_texture_count(), 1);
+    }
+
+    #[test]
+    fn repeated_binds_check_palette_and_guest_pixels_before_reusing_an_upload() {
+        let mut gpu = RecordingGpu::default();
+        let mut bridge = GpuBridge::new(640, 480);
+        let mut palette = [[0u8; 4]; 256];
+        palette[0] = [0, 0, 255, 255];
+        let mut bind = |gpu: &mut RecordingGpu, pixels: &[u8], palette: &[[u8; 4]; 256]| {
+            bridge
+                .upload_or_get_guest_texture(
+                    gpu,
+                    0x0100_0000,
+                    2,
+                    2,
+                    XboxTexFormat::P8,
+                    pixels,
+                    Some(palette),
+                )
+                .unwrap()
+        };
+        let id = bind(&mut gpu, &[0; 4], &palette);
+        assert_eq!(bind(&mut gpu, &[0; 4], &palette), id);
+        palette[0] = [255, 0, 0, 255];
+        assert_eq!(bind(&mut gpu, &[0; 4], &palette), id);
+        assert_eq!(bind(&mut gpu, &[1; 4], &palette), id);
+        assert_eq!(
+            gpu.uploads,
+            [
+                (id, 0, 16, [255, 0, 0, 255]),
+                (id, 0, 16, [0, 0, 255, 255]),
+                (id, 0, 16, [0, 0, 0, 0])
+            ]
+        );
+    }
+
+    #[test]
+    fn two_draws_can_share_p8_pixels_with_different_palettes_before_present() {
+        let mut gpu = RecordingGpu::default();
+        let mut bridge = GpuBridge::new(640, 480);
+        let address = 0x0200_0000;
+        let draw = |bridge: &mut GpuBridge, gpu: &mut RecordingGpu, color| {
+            let palette = [color; 256];
+            let id = bridge
+                .upload_or_get_guest_texture(
+                    gpu,
+                    address,
+                    2,
+                    2,
+                    XboxTexFormat::P8,
+                    &[0; 4],
+                    Some(&palette),
+                )
+                .unwrap();
+            let v = Im2dVertex {
+                x: 0.,
+                y: 0.,
+                z: 0.,
+                rhw: 1.,
+                color: u32::MAX,
+                u: 0.,
+                v: 0.,
+            };
+            bridge.submit_im2d(
+                gpu,
+                XboxPrimitiveType::TriangleList,
+                &[v; 3],
+                None,
+                Some(id),
+                &default_state(),
+            );
+            id
+        };
+        let red = draw(&mut bridge, &mut gpu, [0, 0, 255, 255]);
+        let blue = draw(&mut bridge, &mut gpu, [255, 0, 0, 255]);
+        assert_ne!(red, blue);
+        assert_eq!(draw(&mut bridge, &mut gpu, [0, 0, 255, 255]), red);
+        assert_eq!(gpu.uploads.len(), 2);
+        bridge.present(&mut gpu);
+        assert_eq!(draw(&mut bridge, &mut gpu, [255, 0, 0, 255]), blue);
+        assert_eq!(draw(&mut bridge, &mut gpu, [0, 255, 0, 255]), red);
+        assert_eq!(gpu.created_textures, 2);
+        bridge.invalidate_guest_range(&mut gpu, address, 4);
+        assert_eq!(bridge.cached_texture_count(), 0);
+        assert!(gpu.destroyed_textures.is_empty());
+        bridge.present(&mut gpu);
+        assert_eq!(gpu.destroyed_textures, [red, blue]);
     }
 
     #[test]

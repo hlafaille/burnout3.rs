@@ -11,12 +11,34 @@ pub enum XboxTexFormat {
     A1R5G5B5,
     A4R4G4B4,
     P8,
+    V8U8,
     Dxt1,
     Dxt3,
     Dxt5,
     LinearA8R8G8B8,
     LinearR5G6B5,
     Yuy2,
+}
+
+impl XboxTexFormat {
+    /// Byte footprint of a single Xbox mip. Blocks smaller than 4×4 still
+    /// occupy an entire DXT block.
+    pub fn level_size(self, width: u32, height: u32) -> usize {
+        let w = width as usize;
+        let h = height as usize;
+        match self {
+            Self::Dxt1 => w.div_ceil(4) * h.div_ceil(4) * 8,
+            Self::Dxt3 | Self::Dxt5 => w.div_ceil(4) * h.div_ceil(4) * 16,
+            Self::A8R8G8B8 | Self::X8R8G8B8 | Self::LinearA8R8G8B8 => w * h * 4,
+            Self::P8 => w * h,
+            Self::V8U8
+            | Self::R5G6B5
+            | Self::A1R5G5B5
+            | Self::A4R4G4B4
+            | Self::LinearR5G6B5
+            | Self::Yuy2 => w * h * 2,
+        }
+    }
 }
 
 /// Errors produced when decoding an Xbox texture to RGBA8.
@@ -348,6 +370,17 @@ pub fn decode_xbox_texture_to_rgba8(
                 let g = expand_4_to_8(((c >> 4) & 0x0F) as u8);
                 let b = expand_4_to_8((c & 0x0F) as u8);
                 out.extend_from_slice(&[r, g, b, a]);
+            }
+            Ok(out)
+        }
+        XboxTexFormat::V8U8 => {
+            check_swizzled_dims(width, height)?;
+            check_len(src.len(), pixel_count * 2)?;
+            let linear = unswizzle_rect(src, width, height, 2);
+            let mut out = Vec::with_capacity(pixel_count * 4);
+            for uv in linear.as_chunks::<2>().0 {
+                // Store signed offsets in a filterable unsigned texture.
+                out.extend_from_slice(&[uv[0] ^ 0x80, uv[1] ^ 0x80, 0, 255]);
             }
             Ok(out)
         }

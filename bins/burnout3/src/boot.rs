@@ -6,9 +6,9 @@ use std::sync::{Arc, Mutex};
 
 use b3_gpu_bridge::encoder::{GpuBridge, RenderStateKey};
 use b3_platform::{
-    AudioSink, BlendFactor, BufferId, CompareOp, CullMode, DrawCall, GamepadState, GpuDevice,
-    InputSource, PipelineDesc, PipelineId, PlatformBackend, PrimitiveTopology, ShaderFormatCap,
-    ShaderId, ShaderStage, TextureDesc, TextureId,
+    AudioSink, BlendFactor, BufferId, ColorTarget, CompareOp, CullMode, DrawCall, GamepadState,
+    GpuDevice, InputSource, PipelineDesc, PipelineId, PlatformBackend, PrimitiveTopology,
+    ShaderFormatCap, ShaderId, ShaderStage, TextureDesc, TextureId,
 };
 use b3_platform_headless::HeadlessBackend;
 use b3_platform_sdl3::{Sdl3Backend, Sdl3Config};
@@ -141,6 +141,14 @@ impl GpuDevice for SharedBackendGpu {
             .expect("platform backend mutex poisoned")
             .gpu_mut()
             .create_pipeline(desc)
+    }
+
+    fn set_render_target(&mut self, target: Option<ColorTarget>) {
+        self.backend
+            .lock()
+            .expect("platform backend mutex poisoned")
+            .gpu_mut()
+            .set_render_target(target);
     }
 
     fn clear_color(&mut self, rgba: [f32; 4]) {

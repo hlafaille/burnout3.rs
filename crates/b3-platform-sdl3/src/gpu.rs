@@ -3,13 +3,13 @@
 //! Shader format selection (`MSL` vs `SPIRV`) is queried dynamically at runtime via
 //! `SDL_GetGPUShaderFormats` with no OS-specific conditional compilation.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::CString;
 
 use b3_platform::{
-    BlendFactor, BufferId, CompareOp, CullMode, DrawCall, GpuDevice, PipelineDesc, PipelineId,
-    PrimitiveTopology, ShaderFormatCap, ShaderId, ShaderStage, TextureDesc, TextureFormat,
-    TextureId, VertexFormat,
+    AddressMode, BlendFactor, BufferId, ColorTarget, CompareOp, CullMode, DrawCall, GpuDevice,
+    MipFilter, PipelineDesc, PipelineId, PrimitiveTopology, SamplerDesc, ShaderFormatCap, ShaderId,
+    ShaderStage, TextureDesc, TextureFormat, TextureId, VertexFormat,
 };
 use sdl3::VideoSubsystem;
 use sdl3::gpu::{
@@ -22,22 +22,127 @@ use sdl3::gpu::{
 };
 use sdl3::video::Window;
 
-use crate::shader_compiler::{CompiledShaderArtifact, NagaShaderCompiler, ShaderReflection};
+use crate::shader_compiler::{CompiledShaderArtifact, NagaShaderCompiler};
 
 struct TextureRecord {
     desc: TextureDesc,
     handle: Option<Texture<'static>>,
+    depth: Vec<Texture<'static>>,
 }
 
-struct BufferRecord {
-    size: usize,
-    handle: Option<Buffer>,
+/// Draw ranges and clears must stay in guest order. A later pass may sample an
+/// earlier pass, or resume a color/depth pair after updating another texture.
+#[derive(Debug)]
+struct PendingPass {
+    target: Option<ColorTarget>,
+    draws: std::ops::Range<usize>,
+    color: Option<[f32; 4]>,
+    depth_stencil: Option<(f32, u8)>,
+    viewport: [f32; 6],
+}
+
+fn attachment_bounds(width: u32, height: u32, viewport: [f32; 6]) -> (f32, f32, f32, f32) {
+    let [x, y, w, h, _, _] = viewport;
+    let (width, height) = (width as f32, height as f32);
+    // Small environment and filter targets retain a display-sized guest
+    // viewport. The menu instead uses a subrectangle inside the back buffer.
+    if w > 0. && h > 0. && x >= 0. && y >= 0. && x + w <= width && y + h <= height {
+        (x, y, w, h)
+    } else {
+        (0., 0., width, height)
+    }
+}
+
+fn pending_pass(
+    passes: &mut Vec<PendingPass>,
+    target: Option<ColorTarget>,
+    viewport: [f32; 6],
+    draw_count: usize,
+    clear: bool,
+) -> &mut PendingPass {
+    let start = passes.last().is_none_or(|pass| {
+        pass.target != target || (!pass.draws.is_empty() && (clear || pass.viewport != viewport))
+    });
+    if start {
+        let first = !passes.iter().any(|pass| pass.target == target);
+        passes.push(PendingPass {
+            target,
+            draws: draw_count..draw_count,
+            color: first.then_some([0.0, 0.0, 0.0, 1.0]),
+            depth_stencil: first.then_some((1.0, 0)),
+            viewport,
+        });
+    }
+    let pass = passes.last_mut().unwrap();
+    pass.viewport = viewport;
+    pass
+}
+
+fn depth_attachment(
+    dev: &Device,
+    format: SdlTextureFormat,
+    width: u32,
+    height: u32,
+) -> Option<Texture<'static>> {
+    let info = TextureCreateInfo::new()
+        .with_type(TextureType::_2D)
+        .with_format(format)
+        .with_usage(TextureUsage::DEPTH_STENCIL_TARGET)
+        .with_width(width.max(1))
+        .with_height(height.max(1))
+        .with_layer_count_or_depth(1)
+        .with_num_levels(1)
+        .with_sample_count(SampleCount::NoMultiSampling);
+    dev.create_texture(info).ok()
+}
+
+/// The bridge submits transient vertex and index ranges. Stage them together
+/// so one cycled upload serves every draw without creating a buffer per mesh.
+#[derive(Default)]
+struct GeometryStream {
+    bytes: Vec<u8>,
+    ranges: HashMap<BufferId, std::ops::Range<usize>>,
+}
+
+impl GeometryStream {
+    fn allocate(&mut self, id: BufferId, size: usize) {
+        let Some(start) = self.bytes.len().checked_next_multiple_of(16) else {
+            return;
+        };
+        let Some(end) = start.checked_add(size) else {
+            return;
+        };
+        if size == 0 || end > u32::MAX as usize {
+            return;
+        }
+        self.bytes.resize(end, 0);
+        self.ranges.insert(id, start..end);
+    }
+
+    fn write(&mut self, id: BufferId, offset: usize, data: &[u8]) {
+        if let Some(range) = self.ranges.get(&id)
+            && let Some(dest) = self.bytes[range.clone()].get_mut(offset..)
+        {
+            let n = data.len().min(dest.len());
+            dest[..n].copy_from_slice(&data[..n]);
+        }
+    }
+
+    fn offset(&self, id: BufferId) -> Option<u32> {
+        self.ranges.get(&id).map(|range| range.start as u32)
+    }
+
+    fn release(&mut self, id: BufferId) {
+        self.ranges.remove(&id);
+        if self.ranges.is_empty() {
+            self.bytes.clear();
+        }
+    }
 }
 
 struct ShaderRecord {
     stage: ShaderStage,
     handle: Option<Shader>,
-    _reflection: ShaderReflection,
 }
 
 struct PipelineRecord {
@@ -51,10 +156,40 @@ struct PendingTextureUpload {
     data: Vec<u8>,
 }
 
-struct PendingBufferUpload {
-    buffer_id: u64,
-    offset: u32,
-    data: Vec<u8>,
+/// Keep timings local to the device. Averages can hide an occasional hitch,
+/// so report the worst and 95th percentile presentation intervals as well.
+#[derive(Default)]
+struct PerfWindow {
+    previous: Option<std::time::Instant>,
+    frame_us: [u64; 30],
+    times_us: [u128; 4],
+    textures: usize,
+    texture_bytes: usize,
+    buffers: usize,
+    geometry_bytes: u64,
+    draws: usize,
+}
+
+impl PerfWindow {
+    fn record_interval(
+        &mut self,
+        frame: u64,
+        start: std::time::Instant,
+        now: std::time::Instant,
+    ) -> Option<[f64; 3]> {
+        let previous = self.previous.replace(now).unwrap_or(start);
+        let slot = ((frame - 1) % 30) as usize;
+        self.frame_us[slot] = now.duration_since(previous).as_micros() as u64;
+        if slot != 29 {
+            return None;
+        }
+        self.frame_us.sort_unstable();
+        Some([
+            self.frame_us.iter().sum::<u64>() as f64 / 30_000.0,
+            self.frame_us[28] as f64 / 1000.0,
+            self.frame_us[29] as f64 / 1000.0,
+        ])
+    }
 }
 
 /// `SDL_GPU` device implementation with dynamic shader format negotiation and graceful
@@ -63,20 +198,20 @@ pub struct Sdl3GpuDevice {
     device: Option<Device>,
     window_raw: *mut sdl3::sys::video::SDL_Window,
     default_sampler: Option<Sampler>,
+    samplers: HashMap<SamplerDesc, Option<Sampler>>,
     shader_cap: ShaderFormatCap,
     compiler: NagaShaderCompiler,
     next_id: u64,
     textures: BTreeMap<u64, TextureRecord>,
-    buffers: BTreeMap<u64, BufferRecord>,
+    geometry: GeometryStream,
+    geometry_buffer: Option<(u32, Buffer)>,
     shaders: BTreeMap<u64, ShaderRecord>,
     pipelines: BTreeMap<u64, PipelineRecord>,
     pending_texture_uploads: Vec<PendingTextureUpload>,
-    pending_buffer_uploads: Vec<PendingBufferUpload>,
     pending_draws: Vec<DrawCall>,
     upload_xfer: Option<(u32, TransferBuffer)>,
-    clear_color: [f32; 4],
-    clear_depth: f32,
-    clear_stencil: u8,
+    render_target: Option<ColorTarget>,
+    pending_passes: Vec<PendingPass>,
     viewport: [f32; 6],
     scissor: (i32, i32, u32, u32),
     swapchain_claimed: bool,
@@ -84,6 +219,45 @@ pub struct Sdl3GpuDevice {
     depth_format: SdlTextureFormat,
     depth_texture: Option<(u32, u32, Texture<'static>)>,
     frame_count: u64,
+    perf: Option<PerfWindow>,
+}
+
+fn create_stage_sampler(dev: &Device, desc: SamplerDesc) -> Option<Sampler> {
+    use sdl3::gpu::{Filter, SamplerAddressMode, SamplerMipmapMode};
+    let filter = |linear| {
+        if linear {
+            Filter::Linear
+        } else {
+            Filter::Nearest
+        }
+    };
+    let [u, v, w] = desc.address.map(|mode| match mode {
+        AddressMode::Repeat => SamplerAddressMode::Repeat,
+        AddressMode::Mirror => SamplerAddressMode::MirroredRepeat,
+        AddressMode::Clamp => SamplerAddressMode::ClampToEdge,
+    });
+    let mip = match desc.mip_filter {
+        MipFilter::Linear => SamplerMipmapMode::Linear,
+        _ => SamplerMipmapMode::Nearest,
+    };
+    let info = SamplerCreateInfo::new()
+        .with_address_mode_u(u)
+        .with_address_mode_v(v)
+        .with_address_mode_w(w)
+        .with_min_filter(filter(desc.linear_min))
+        .with_mag_filter(filter(desc.linear_mag))
+        .with_mipmap_mode(mip)
+        .with_max_lod(if desc.mip_filter == MipFilter::Disabled {
+            0.0
+        } else {
+            16.0
+        })
+        .with_mip_lod_bias(f32::from_bits(desc.lod_bias_bits))
+        .with_enable_anisotropy(desc.max_anisotropy > 1)
+        .with_max_anisotropy(f32::from(desc.max_anisotropy.max(1)));
+    dev.create_sampler(info)
+        .map_err(|err| eprintln!("sdl3-gpu: sampler creation failed: {err}"))
+        .ok()
 }
 
 fn parse_dump_frame_config() -> Option<(u64, String)> {
@@ -207,20 +381,20 @@ impl Sdl3GpuDevice {
             device,
             window_raw: window.raw(),
             default_sampler,
+            samplers: HashMap::new(),
             shader_cap,
             compiler: NagaShaderCompiler::new(),
             next_id: 1,
             textures: BTreeMap::new(),
-            buffers: BTreeMap::new(),
+            geometry: GeometryStream::default(),
+            geometry_buffer: None,
             shaders: BTreeMap::new(),
             pipelines: BTreeMap::new(),
             pending_texture_uploads: Vec::new(),
-            pending_buffer_uploads: Vec::new(),
             pending_draws: Vec::new(),
             upload_xfer: None,
-            clear_color: [0.0, 0.0, 0.0, 1.0],
-            clear_depth: 1.0,
-            clear_stencil: 0,
+            render_target: None,
+            pending_passes: Vec::new(),
             viewport: [0.0, 0.0, w as f32, h as f32, 0.0, 1.0],
             scissor: (0, 0, w, h),
             swapchain_claimed,
@@ -228,6 +402,7 @@ impl Sdl3GpuDevice {
             depth_format,
             depth_texture: None,
             frame_count: 0,
+            perf: std::env::var_os("B3_PERF").map(|_| PerfWindow::default()),
         }
     }
 
@@ -239,6 +414,16 @@ impl Sdl3GpuDevice {
     /// Returns the number of frames presented so far.
     pub fn frame_count(&self) -> u64 {
         self.frame_count
+    }
+
+    fn pass(&mut self, clear: bool) -> &mut PendingPass {
+        pending_pass(
+            &mut self.pending_passes,
+            self.render_target,
+            self.viewport,
+            self.pending_draws.len(),
+            clear,
+        )
     }
 
     fn alloc_id(&mut self) -> u64 {
@@ -276,8 +461,9 @@ pub fn select_shader_format_cap(supported: ShaderFormat) -> ShaderFormatCap {
     }
 }
 
-fn map_texture_format(format: TextureFormat) -> SdlTextureFormat {
+fn map_texture_format(format: TextureFormat, display: SdlTextureFormat) -> SdlTextureFormat {
     match format {
+        TextureFormat::DisplayColor | TextureFormat::DisplayCube => display,
         TextureFormat::Rgba8Unorm => SdlTextureFormat::R8g8b8a8Unorm,
         TextureFormat::Bc1RgbaUnorm => SdlTextureFormat::Bc1RgbaUnorm,
         TextureFormat::Bc2RgbaUnorm => SdlTextureFormat::Bc2RgbaUnorm,
@@ -338,6 +524,7 @@ fn map_vertex_format(format: VertexFormat) -> VertexElementFormat {
         VertexFormat::Float3 => VertexElementFormat::Float3,
         VertexFormat::Float4 => VertexElementFormat::Float4,
         VertexFormat::Unorm8x4 => VertexElementFormat::Ubyte4Norm,
+        VertexFormat::Uint => VertexElementFormat::Uint,
     }
 }
 
@@ -362,26 +549,53 @@ impl GpuDevice for Sdl3GpuDevice {
 
     fn create_texture(&mut self, desc: TextureDesc) -> TextureId {
         let id = self.alloc_id();
+        let (kind, layers) = if desc.format == TextureFormat::DisplayCube {
+            (TextureType::Cube, 6)
+        } else {
+            (TextureType::_2D, 1)
+        };
         let handle = self.device.as_ref().and_then(|dev| {
-            let usage = if desc.format == TextureFormat::Depth24PlusStencil8 {
-                TextureUsage::DEPTH_STENCIL_TARGET
-            } else {
-                TextureUsage::SAMPLER
+            let usage = match desc.format {
+                TextureFormat::Depth24PlusStencil8 => TextureUsage::DEPTH_STENCIL_TARGET,
+                TextureFormat::DisplayColor | TextureFormat::DisplayCube => {
+                    TextureUsage::COLOR_TARGET | TextureUsage::SAMPLER
+                }
+                _ => TextureUsage::SAMPLER,
             };
             let info = TextureCreateInfo::new()
-                .with_type(TextureType::_2D)
-                .with_format(map_texture_format(desc.format))
+                .with_type(kind)
+                .with_format(map_texture_format(desc.format, self.swapchain_format))
                 .with_usage(usage)
                 .with_width(desc.width.max(1))
                 .with_height(desc.height.max(1))
-                .with_layer_count_or_depth(1)
+                .with_layer_count_or_depth(layers)
                 .with_num_levels(desc.mip_levels.max(1))
                 .with_sample_count(SampleCount::NoMultiSampling);
             dev.create_texture(info).ok()
         });
+        let mut depth = Vec::new();
+        if matches!(
+            desc.format,
+            TextureFormat::DisplayColor | TextureFormat::DisplayCube
+        ) && let Some(dev) = &self.device
+        {
+            for _ in 0..layers {
+                let Some(texture) =
+                    depth_attachment(dev, self.depth_format, desc.width, desc.height)
+                else {
+                    eprintln!("sdl3-gpu: failed to allocate depth for {desc:?}");
+                    break;
+                };
+                depth.push(texture);
+            }
+        }
         self.textures.insert(
             id,
-            TextureRecord { desc, handle },
+            TextureRecord {
+                desc,
+                handle,
+                depth,
+            },
         );
         TextureId(id)
     }
@@ -401,61 +615,43 @@ impl GpuDevice for Sdl3GpuDevice {
     }
 
     fn create_buffer(&mut self, size: usize) -> BufferId {
-        let id = self.alloc_id();
-        let handle = self.device.as_ref().and_then(|dev| {
-            let clamped = u32::try_from(size.max(1)).unwrap_or(u32::MAX);
-            dev.create_buffer()
-                .with_usage(BufferUsageFlags::VERTEX | BufferUsageFlags::INDEX)
-                .with_size(clamped)
-                .build()
-                .ok()
-        });
-        self.buffers.insert(
-            id,
-            BufferRecord { size, handle },
-        );
-        BufferId(id)
+        let id = BufferId(self.alloc_id());
+        self.geometry.allocate(id, size);
+        id
     }
 
     fn upload_buffer_data(&mut self, id: BufferId, offset: usize, data: &[u8]) {
-        if self.buffers.contains_key(&id.0) && !data.is_empty() {
-            let offset_u32 = u32::try_from(offset).unwrap_or(u32::MAX);
-            self.pending_buffer_uploads.push(PendingBufferUpload {
-                buffer_id: id.0,
-                offset: offset_u32,
-                data: data.to_vec(),
-            });
-        }
+        self.geometry.write(id, offset, data);
     }
 
     fn destroy_buffer(&mut self, id: BufferId) {
-        self.buffers.remove(&id.0);
+        self.geometry.release(id);
     }
 
     fn create_shader_wgsl(&mut self, stage: ShaderStage, wgsl_source: &str) -> ShaderId {
         let id = self.alloc_id();
         let entry = default_entry_point(stage);
-        let reflection = NagaShaderCompiler::reflect_wgsl(wgsl_source).unwrap_or_default();
-        let artifact = match self
-            .compiler
-            .compile_wgsl(wgsl_source, stage, entry, self.shader_cap)
-        {
-            Ok(a) => Some(a),
-            Err(e) => {
-                eprintln!("sdl3-gpu: naga compile failed ({stage:?}): {e}");
-                None
-            }
-        };
+        let artifact =
+            match self
+                .compiler
+                .compile_with_reflection(wgsl_source, stage, entry, self.shader_cap)
+            {
+                Ok(a) => Some(a),
+                Err(e) => {
+                    eprintln!("sdl3-gpu: naga compile failed ({stage:?}): {e}");
+                    None
+                }
+            };
 
         let handle = self.device.as_ref().and_then(|dev| {
-            let artifact = artifact?;
+            let (artifact, reflection) = artifact?;
             let sdl_stage = map_shader_stage(stage);
             match artifact {
                 CompiledShaderArtifact::Msl {
                     source,
                     entry_point,
                 } => {
-                    let c_entry = CString::new(entry_point).ok()?;
+                    let c_entry = CString::new(entry_point.as_str()).ok()?;
                     match dev
                         .create_shader()
                         .with_code(ShaderFormat::MSL, source.as_bytes(), sdl_stage)
@@ -504,7 +700,6 @@ impl GpuDevice for Sdl3GpuDevice {
             ShaderRecord {
                 stage,
                 handle,
-                _reflection: reflection,
             },
         );
         ShaderId(id)
@@ -593,13 +788,16 @@ impl GpuDevice for Sdl3GpuDevice {
         PipelineId(id)
     }
 
+    fn set_render_target(&mut self, target: Option<ColorTarget>) {
+        self.render_target = target;
+    }
+
     fn clear_color(&mut self, rgba: [f32; 4]) {
-        self.clear_color = rgba;
+        self.pass(true).color = Some(rgba);
     }
 
     fn clear_depth_stencil(&mut self, depth: f32, stencil: u8) {
-        self.clear_depth = depth;
-        self.clear_stencil = stencil;
+        self.pass(true).depth_stencil = Some((depth, stencil));
     }
 
     fn set_viewport(
@@ -619,18 +817,32 @@ impl GpuDevice for Sdl3GpuDevice {
     }
 
     fn draw(&mut self, call: &DrawCall) {
+        if let Some(dev) = self.device.as_ref() {
+            for desc in &call.samplers {
+                self.samplers
+                    .entry(*desc)
+                    .or_insert_with(|| create_stage_sampler(dev, *desc));
+            }
+        }
+        self.pass(false).draws.end += 1;
         self.pending_draws.push(call.clone());
     }
 
     fn present(&mut self) {
         let t0 = std::time::Instant::now();
         let tex_uploads = std::mem::take(&mut self.pending_texture_uploads);
-        let buf_uploads = std::mem::take(&mut self.pending_buffer_uploads);
+        let geometry_size = self.geometry.bytes.len() as u32;
+        if !self.pending_passes.iter().any(|pass| pass.target.is_none()) {
+            pending_pass(
+                &mut self.pending_passes,
+                None,
+                self.viewport,
+                self.pending_draws.len(),
+                false,
+            );
+        }
+        let passes = std::mem::take(&mut self.pending_passes);
         let draws = std::mem::take(&mut self.pending_draws);
-        let n_tex = tex_uploads.len();
-        let b_tex: usize = tex_uploads.iter().map(|u| u.data.len()).sum();
-        let n_buf = buf_uploads.len();
-        let n_draw = draws.len();
         let mut copy_us: u128 = 0;
         let mut acquire_us: u128 = 0;
         let mut submit_us: u128 = 0;
@@ -640,29 +852,30 @@ impl GpuDevice for Sdl3GpuDevice {
             && !self.window_raw.is_null()
             && let Ok(cmd) = dev.acquire_command_buffer()
         {
+            let mut submitted = false;
             let tc0 = std::time::Instant::now();
             // 1. Copy pass: pack all staged buffer & texture uploads into one reusable TransferBuffer.
-            if !tex_uploads.is_empty() || !buf_uploads.is_empty() {
-                let mut total_bytes: u32 = 0;
-                let mut buf_plan: Vec<(usize, u32, u32)> = Vec::with_capacity(buf_uploads.len());
-                for (i, upload) in buf_uploads.iter().enumerate() {
-                    let Some(buf_rec) = self.buffers.get(&upload.buffer_id) else {
-                        continue;
-                    };
-                    if buf_rec.handle.is_none() {
-                        continue;
-                    }
-                    let len = upload
-                        .data
-                        .len()
-                        .min(buf_rec.size.saturating_sub(upload.offset as usize));
-                    if len == 0 {
-                        continue;
-                    }
-                    let off = (total_bytes + 15) & !15;
-                    total_bytes = off.saturating_add(len as u32);
-                    buf_plan.push((i, off, len as u32));
+            let mut uploaded_geometry = None;
+            if !tex_uploads.is_empty() || geometry_size != 0 {
+                if geometry_size != 0
+                    && self
+                        .geometry_buffer
+                        .as_ref()
+                        .is_none_or(|(cap, _)| *cap < geometry_size)
+                {
+                    let capacity = geometry_size
+                        .checked_next_power_of_two()
+                        .unwrap_or(geometry_size);
+                    self.geometry_buffer = dev
+                        .create_buffer()
+                        .with_usage(BufferUsageFlags::VERTEX | BufferUsageFlags::INDEX)
+                        .with_size(capacity)
+                        .build()
+                        .map_err(|e| eprintln!("sdl3-gpu: geometry allocation failed: {e}"))
+                        .ok()
+                        .map(|buf| (capacity, buf));
                 }
+                let mut total_bytes = geometry_size;
                 let mut tex_plan: Vec<(usize, u32, u32, u32, u32)> =
                     Vec::with_capacity(tex_uploads.len());
                 for (i, upload) in tex_uploads.iter().enumerate() {
@@ -702,11 +915,7 @@ impl GpuDevice for Sdl3GpuDevice {
                         {
                             let mut map = xfer.map::<u8>(dev, true);
                             let dst = map.mem_mut();
-                            for &(i, off, len) in &buf_plan {
-                                let o = off as usize;
-                                let l = len as usize;
-                                dst[o..o + l].copy_from_slice(&buf_uploads[i].data[..l]);
-                            }
+                            dst[..geometry_size as usize].copy_from_slice(&self.geometry.bytes);
                             for &(i, off, len, _, _) in &tex_plan {
                                 let o = off as usize;
                                 let l = len as usize;
@@ -715,22 +924,20 @@ impl GpuDevice for Sdl3GpuDevice {
                             map.unmap();
                         }
 
-                        for &(i, off, len) in &buf_plan {
-                            let upload = &buf_uploads[i];
-                            if let Some(dst_buf) =
-                                self.buffers.get(&upload.buffer_id).and_then(|r| r.handle.as_ref())
-                            {
-                                copy_pass.upload_to_gpu_buffer(
-                                    TransferBufferLocation::new()
-                                        .with_transfer_buffer(xfer)
-                                        .with_offset(off),
-                                    BufferRegion::new()
-                                        .with_buffer(dst_buf)
-                                        .with_offset(upload.offset)
-                                        .with_size(len),
-                                    false,
-                                );
-                            }
+                        if let Some((_, buffer)) = &self.geometry_buffer
+                            && geometry_size != 0
+                        {
+                            copy_pass.upload_to_gpu_buffer(
+                                TransferBufferLocation::new()
+                                    .with_transfer_buffer(xfer)
+                                    .with_offset(0),
+                                BufferRegion::new()
+                                    .with_buffer(buffer)
+                                    .with_offset(0)
+                                    .with_size(geometry_size),
+                                true,
+                            );
+                            uploaded_geometry = Some(buffer);
                         }
 
                         for &(i, off, _len, w, h) in &tex_plan {
@@ -795,87 +1002,90 @@ impl GpuDevice for Sdl3GpuDevice {
                     .as_ref()
                     .map_or(raw_swapchain, |t| t.raw());
 
-                let target_info = sdl3::sys::gpu::SDL_GPUColorTargetInfo {
-                    texture: render_target_ptr,
-                    mip_level: 0,
-                    layer_or_depth_plane: 0,
-                    clear_color: sdl3::sys::pixels::SDL_FColor {
-                        r: self.clear_color[0],
-                        g: self.clear_color[1],
-                        b: self.clear_color[2],
-                        a: self.clear_color[3],
-                    },
-                    load_op: sdl3::sys::gpu::SDL_GPULoadOp::CLEAR,
-                    store_op: sdl3::sys::gpu::SDL_GPUStoreOp::STORE,
-                    resolve_texture: std::ptr::null_mut(),
-                    resolve_mip_level: 0,
-                    resolve_layer: 0,
-                    cycle: false,
-                    cycle_resolve_texture: false,
-                    ..Default::default()
-                };
                 let need_depth_resize = self
                     .depth_texture
                     .as_ref()
-                    .is_none_or(|(dw, dh, _)| *dw != sw_w.max(1) || *dh != sw_h.max(1));
+                    .is_none_or(|(dw, dh, _)| *dw != sw_w || *dh != sw_h);
                 if need_depth_resize {
-                    let info = TextureCreateInfo::new()
-                        .with_type(TextureType::_2D)
-                        .with_format(self.depth_format)
-                        .with_usage(TextureUsage::DEPTH_STENCIL_TARGET)
-                        .with_width(sw_w.max(1))
-                        .with_height(sw_h.max(1))
-                        .with_layer_count_or_depth(1)
-                        .with_num_levels(1)
-                        .with_sample_count(SampleCount::NoMultiSampling);
-                    self.depth_texture = dev
-                        .create_texture(info)
-                        .ok()
-                        .map(|t| (sw_w.max(1), sw_h.max(1), t));
+                    self.depth_texture = depth_attachment(dev, self.depth_format, sw_w, sw_h)
+                        .map(|t| (sw_w, sw_h, t));
                 }
-                let depth_target_opt = self.depth_texture.as_ref().map(|(_, _, dtex)| {
-                    sdl3::sys::gpu::SDL_GPUDepthStencilTargetInfo {
-                        texture: dtex.raw(),
-                        clear_depth: self.clear_depth,
-                        load_op: sdl3::sys::gpu::SDL_GPULoadOp::CLEAR,
-                        store_op: sdl3::sys::gpu::SDL_GPUStoreOp::DONT_CARE,
-                        stencil_load_op: sdl3::sys::gpu::SDL_GPULoadOp::CLEAR,
-                        stencil_store_op: sdl3::sys::gpu::SDL_GPUStoreOp::DONT_CARE,
-                        cycle: true,
-                        clear_stencil: self.clear_stencil,
-                        ..Default::default()
-                    }
-                });
-                let depth_target_ptr = depth_target_opt
-                    .as_ref()
-                    .map_or(std::ptr::null(), |dt| dt as *const _);
-                let raw_pass = unsafe {
-                    sdl3::sys::gpu::SDL_BeginGPURenderPass(
-                        cmd.raw(),
-                        &target_info,
-                        1,
-                        depth_target_ptr,
-                    )
-                };
-                if !raw_pass.is_null() {
-                    let target_aspect = {
-                        let base_w = self.viewport[2];
-                        let base_h = self.viewport[3];
-                        if base_w > 1.0 && base_h > 1.0 {
-                            base_w / base_h
-                        } else {
-                            4.0 / 3.0
-                        }
+                for pass in &passes {
+                    let (target, depth, bounds) = if let Some(color_target) = pass.target {
+                        let Some(rec) = self.textures.get(&color_target.texture.0) else {
+                            continue;
+                        };
+                        let Some(color) = rec.handle.as_ref() else {
+                            continue;
+                        };
+                        let bounds =
+                            attachment_bounds(rec.desc.width, rec.desc.height, pass.viewport);
+                        (
+                            color.raw(),
+                            rec.depth.get(color_target.layer as usize),
+                            bounds,
+                        )
+                    } else {
+                        let [_, _, w, h, _, _] = pass.viewport;
+                        let aspect = if w > 1.0 && h > 1.0 { w / h } else { 4.0 / 3.0 };
+                        let bounds = compute_aspect_fit_viewport(sw_w, sw_h, aspect);
+                        let depth = self.depth_texture.as_ref().map(|(_, _, tex)| tex);
+                        (render_target_ptr, depth, bounds)
                     };
-                    let (vp_x, vp_y, vp_w, vp_h) =
-                        compute_aspect_fit_viewport(sw_w, sw_h, target_aspect);
+                    use sdl3::sys::gpu::{SDL_GPULoadOp as Load, SDL_GPUStoreOp as Store};
+                    let [r, g, b, a] = pass.color.unwrap_or_default();
+                    let target_info = sdl3::sys::gpu::SDL_GPUColorTargetInfo {
+                        texture: target,
+                        layer_or_depth_plane: pass.target.map_or(0, |t| t.layer),
+                        clear_color: sdl3::sys::pixels::SDL_FColor { r, g, b, a },
+                        load_op: if pass.color.is_some() {
+                            Load::CLEAR
+                        } else {
+                            Load::LOAD
+                        },
+                        store_op: Store::STORE,
+                        ..Default::default()
+                    };
+                    let depth_target_opt = depth.map(|dtex| {
+                        let (clear_depth, clear_stencil) = pass.depth_stencil.unwrap_or((1.0, 0));
+                        let load = if pass.depth_stencil.is_some() {
+                            Load::CLEAR
+                        } else {
+                            Load::LOAD
+                        };
+                        sdl3::sys::gpu::SDL_GPUDepthStencilTargetInfo {
+                            texture: dtex.raw(),
+                            clear_depth,
+                            clear_stencil,
+                            load_op: load,
+                            store_op: Store::STORE,
+                            stencil_load_op: load,
+                            stencil_store_op: Store::STORE,
+                            ..Default::default()
+                        }
+                    });
+                    let depth_target_ptr = depth_target_opt
+                        .as_ref()
+                        .map_or(std::ptr::null(), |dt| dt as *const _);
+                    let raw_pass = unsafe {
+                        sdl3::sys::gpu::SDL_BeginGPURenderPass(
+                            cmd.raw(),
+                            &target_info,
+                            1,
+                            depth_target_ptr,
+                        )
+                    };
+                    if raw_pass.is_null() {
+                        continue;
+                    }
+                    let (vp_x, vp_y, vp_w, vp_h) = bounds;
                     let vp = sdl3::sys::gpu::SDL_GPUViewport {
                         x: vp_x,
                         y: vp_y,
                         w: vp_w.max(1.0),
                         h: vp_h.max(1.0),
-                        min_depth: self.viewport[4],
-                        max_depth: self.viewport[5],
+                        min_depth: pass.viewport[4],
+                        max_depth: pass.viewport[5],
                     };
                     unsafe {
                         sdl3::sys::gpu::SDL_SetGPUViewport(raw_pass, &vp);
@@ -890,17 +1100,16 @@ impl GpuDevice for Sdl3GpuDevice {
                         sdl3::sys::gpu::SDL_SetGPUScissor(raw_pass, &sc);
                     }
 
-                    for call in &draws {
+                    for call in &draws[pass.draws.clone()] {
                         let Some(pipe_rec) = self.pipelines.get(&call.pipeline.0) else {
                             continue;
                         };
                         let Some(pipe_handle) = pipe_rec.handle.as_ref() else {
                             continue;
                         };
-                        let Some(vb_rec) = self.buffers.get(&call.vertex_buffer.0) else {
-                            continue;
-                        };
-                        let Some(vb_handle) = vb_rec.handle.as_ref() else {
+                        let (Some(vb_offset), Some(buffer)) =
+                            (self.geometry.offset(call.vertex_buffer), uploaded_geometry)
+                        else {
                             continue;
                         };
                         unsafe {
@@ -909,20 +1118,26 @@ impl GpuDevice for Sdl3GpuDevice {
                                 pipe_handle.raw(),
                             );
                             let vb_binding = sdl3::sys::gpu::SDL_GPUBufferBinding {
-                                buffer: vb_handle.raw(),
-                                offset: 0,
+                                buffer: buffer.raw(),
+                                offset: vb_offset,
                             };
                             sdl3::sys::gpu::SDL_BindGPUVertexBuffers(raw_pass, 0, &vb_binding, 1);
                         }
 
                         if !call.textures.is_empty()
-                            && let Some(sampler) = self.default_sampler.as_ref()
+                            && let Some(default) = self.default_sampler.as_ref()
                         {
                             let bindings: Vec<sdl3::sys::gpu::SDL_GPUTextureSamplerBinding> = call
                                 .textures
                                 .iter()
-                                .filter_map(|tid| {
+                                .enumerate()
+                                .filter_map(|(slot, tid)| {
                                     let tex = self.textures.get(&tid.0)?.handle.as_ref()?;
+                                    let sampler = call
+                                        .samplers
+                                        .get(slot)
+                                        .and_then(|desc| self.samplers.get(desc)?.as_ref())
+                                        .unwrap_or(default);
                                     Some(sdl3::sys::gpu::SDL_GPUTextureSamplerBinding {
                                         texture: tex.raw(),
                                         sampler: sampler.raw(),
@@ -959,13 +1174,12 @@ impl GpuDevice for Sdl3GpuDevice {
                         }
 
                         if let Some(ib_id) = call.index_buffer
-                            && let Some(ib_rec) = self.buffers.get(&ib_id.0)
-                            && let Some(ib_handle) = ib_rec.handle.as_ref()
+                            && let Some(ib_offset) = self.geometry.offset(ib_id)
                             && call.index_count > 0
                         {
                             let ib_binding = sdl3::sys::gpu::SDL_GPUBufferBinding {
-                                buffer: ib_handle.raw(),
-                                offset: 0,
+                                buffer: buffer.raw(),
+                                offset: ib_offset,
                             };
                             unsafe {
                                 sdl3::sys::gpu::SDL_BindGPUIndexBuffer(
@@ -1070,7 +1284,7 @@ impl GpuDevice for Sdl3GpuDevice {
                     }
                     let ts0 = std::time::Instant::now();
                     let fence = unsafe { sdl3::sys::gpu::SDL_SubmitGPUCommandBufferAndAcquireFence(cmd.raw()) };
-                    let _ = ts0.elapsed().as_micros();
+                    submit_us = ts0.elapsed().as_micros();
                     if !fence.is_null() {
                         unsafe {
                             sdl3::sys::gpu::SDL_WaitForGPUFences(dev.raw(), true, &fence, 1);
@@ -1106,85 +1320,144 @@ impl GpuDevice for Sdl3GpuDevice {
                             sdl3::sys::gpu::SDL_ReleaseGPUTransferBuffer(dev.raw(), dl_buf);
                         }
                     }
-                    // Already submitted via fence above; skip the default cmd.submit().
-                    drop(off_tex);
-                    // Update frame_count & release transient buffers before returning early.
-                    for call in &draws {
-                        self.buffers.remove(&call.vertex_buffer.0);
-                        if let Some(ib_id) = call.index_buffer {
-                            self.buffers.remove(&ib_id.0);
-                        }
-                    }
-                    self.frame_count = self.frame_count.saturating_add(1);
-                    return;
+                    // The fence submission already consumed this command buffer.
+                    submitted = true;
                 }
             }
 
-            let ts0 = std::time::Instant::now();
-            let _ = cmd.submit();
-            submit_us = ts0.elapsed().as_micros();
-        }
-        {
-            use std::sync::atomic::{AtomicU64, Ordering};
-            static LAST_NS: AtomicU64 = AtomicU64::new(0);
-            static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-            static SUM_PRESENT: AtomicU64 = AtomicU64::new(0);
-            static SUM_COPY: AtomicU64 = AtomicU64::new(0);
-            static SUM_ACQ: AtomicU64 = AtomicU64::new(0);
-            static SUM_SUB: AtomicU64 = AtomicU64::new(0);
-            static SUM_TEX: AtomicU64 = AtomicU64::new(0);
-            static SUM_BTEX: AtomicU64 = AtomicU64::new(0);
-            static SUM_BUF: AtomicU64 = AtomicU64::new(0);
-            static SUM_DRAW: AtomicU64 = AtomicU64::new(0);
-            static CNT: AtomicU64 = AtomicU64::new(0);
-            let pres_us = t0.elapsed().as_micros() as u64;
-            SUM_PRESENT.fetch_add(pres_us, Ordering::Relaxed);
-            SUM_COPY.fetch_add(copy_us as u64, Ordering::Relaxed);
-            SUM_ACQ.fetch_add(acquire_us as u64, Ordering::Relaxed);
-            SUM_SUB.fetch_add(submit_us as u64, Ordering::Relaxed);
-            SUM_TEX.fetch_add(n_tex as u64, Ordering::Relaxed);
-            SUM_BTEX.fetch_add(b_tex as u64, Ordering::Relaxed);
-            SUM_BUF.fetch_add(n_buf as u64, Ordering::Relaxed);
-            SUM_DRAW.fetch_add(n_draw as u64, Ordering::Relaxed);
-            let c = CNT.fetch_add(1, Ordering::Relaxed) + 1;
-            if c % 30 == 0 && std::env::var_os("B3_PERF").is_some() {
-                let ep = EPOCH.get_or_init(std::time::Instant::now);
-                let now = ep.elapsed().as_nanos() as u64;
-                let prev = LAST_NS.swap(now, Ordering::Relaxed);
-                let dt_ms = if prev == 0 { 1.0 } else { (now - prev) as f64 / 1_000_000.0 };
-                let fps = 30_000.0 / dt_ms.max(0.001);
-                let sp = SUM_PRESENT.swap(0, Ordering::Relaxed) as f64 / 30_000.0;
-                let sc = SUM_COPY.swap(0, Ordering::Relaxed) as f64 / 30_000.0;
-                let sa = SUM_ACQ.swap(0, Ordering::Relaxed) as f64 / 30_000.0;
-                let ss = SUM_SUB.swap(0, Ordering::Relaxed) as f64 / 30_000.0;
-                let st = SUM_TEX.swap(0, Ordering::Relaxed);
-                let sbt = SUM_BTEX.swap(0, Ordering::Relaxed) / 1024;
-                let sb = SUM_BUF.swap(0, Ordering::Relaxed);
-                let sd = SUM_DRAW.swap(0, Ordering::Relaxed);
-                eprintln!(
-                    "PERF f={c} fps={fps:.1} frame_ms={:.1} present_ms={sp:.2} (copy={sc:.2} acq={sa:.2} sub={ss:.2}) tex={st}({sbt}KB) buf={sb} draws={sd} live_tex={} live_buf={}",
-                    dt_ms / 30.0,
-                    self.textures.len(),
-                    self.buffers.len(),
-                );
-            }
-        }
-
-        // Release transient per-frame vertex/index buffers after command submission.
-        for call in &draws {
-            self.buffers.remove(&call.vertex_buffer.0);
-            if let Some(ib_id) = call.index_buffer {
-                self.buffers.remove(&ib_id.0);
+            if !submitted {
+                let ts0 = std::time::Instant::now();
+                let _ = cmd.submit();
+                submit_us = ts0.elapsed().as_micros();
             }
         }
 
         self.frame_count = self.frame_count.saturating_add(1);
+        if let Some(perf) = &mut self.perf {
+            let now = std::time::Instant::now();
+            let times = [
+                now.duration_since(t0).as_micros(),
+                copy_us,
+                acquire_us,
+                submit_us,
+            ];
+            for (sum, time) in perf.times_us.iter_mut().zip(times) {
+                *sum += time;
+            }
+            perf.textures += tex_uploads.len();
+            perf.texture_bytes += tex_uploads.iter().map(|u| u.data.len()).sum::<usize>();
+            perf.geometry_bytes += u64::from(geometry_size);
+            perf.buffers += self.geometry.ranges.len();
+            perf.draws += draws.len();
+            let c = self.frame_count;
+            if let Some([ms, p95, max]) = perf.record_interval(c, t0, now) {
+                let fps = 1000.0 / ms.max(0.001);
+                let [sp, sc, sa, ss] = perf.times_us.map(|us| us as f64 / 30_000.0);
+                eprintln!(
+                    "PERF f={c} fps={fps:.1} frame_ms={ms:.2} present_ms={sp:.2} (copy={sc:.2} acq={sa:.2} sub={ss:.2}) tex={}({}KB) buf={} draws={} live_tex={} live_buf={} geom_kb={} p95_ms={p95:.2} max_ms={max:.2}",
+                    perf.textures,
+                    perf.texture_bytes / 1024,
+                    perf.buffers,
+                    perf.draws,
+                    self.textures.len(),
+                    self.geometry.ranges.len(),
+                    perf.geometry_bytes / 1024,
+                );
+                *perf = PerfWindow {
+                    previous: Some(now),
+                    ..PerfWindow::default()
+                };
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_times_include_game_work_between_presents_and_expose_slow_frames() {
+        let mut perf = PerfWindow::default();
+        let start = std::time::Instant::now();
+        for frame in 1..=29 {
+            let now = start + std::time::Duration::from_millis(10 * frame);
+            assert!(perf.record_interval(frame, start, now).is_none());
+        }
+        let end = start + std::time::Duration::from_millis(350);
+        assert_eq!(
+            perf.record_interval(30, start, end),
+            Some([350.0 / 30.0, 10.0, 60.0])
+        );
+    }
+
+    #[test]
+    fn geometry_keeps_aligned_ranges_and_reuses_space_after_release() {
+        let mut data = GeometryStream::default();
+        let [a, b, c] = [BufferId(1), BufferId(2), BufferId(3)];
+        data.allocate(a, 5);
+        data.allocate(b, 17);
+        data.write(b, 0, &[9, 8]);
+        data.write(a, 3, &[1, 2, 3, 4]);
+        data.write(a, 7, &[7]);
+        assert_eq!(data.offset(a), Some(0));
+        assert_eq!(data.offset(b), Some(16));
+        assert_eq!(&data.bytes[..5], &[0, 0, 0, 1, 2]);
+        assert!(data.bytes[5..16].iter().all(|&n| n == 0));
+        assert_eq!(&data.bytes[16..18], &[9, 8]);
+        data.release(a);
+        data.allocate(c, 16);
+        assert_eq!(data.offset(c), Some(48));
+        assert_eq!(data.offset(b), Some(16));
+        data.release(c);
+        data.release(b);
+        assert!(data.bytes.is_empty());
+        data.allocate(a, usize::MAX);
+        assert_eq!(data.offset(a), None);
+        data.allocate(b, 4);
+        assert_eq!(data.offset(b), Some(0));
+        assert_eq!(&data.bytes, &[0; 4]);
+    }
+
+    #[test]
+    fn pass_boundaries_preserve_display_color_and_depth_across_offscreen_draws() {
+        let mut passes = Vec::new();
+        let display = [0.0, 0.0, 640.0, 480.0, 0.0, 1.0];
+        let cube = [0.0, 0.0, 128.0, 128.0, 0.0, 1.0];
+        let sky = Some(ColorTarget {
+            texture: TextureId(7),
+            layer: 0,
+        });
+        pending_pass(&mut passes, None, display, 0, false).draws.end += 1;
+        pending_pass(&mut passes, sky, cube, 1, true).color = Some([1.0; 4]);
+        pending_pass(&mut passes, sky, cube, 1, true).depth_stencil = Some((0.5, 1));
+        pending_pass(&mut passes, sky, cube, 1, false).draws.end += 1;
+        pending_pass(&mut passes, sky, cube, 2, false).draws.end += 1;
+        pending_pass(&mut passes, None, display, 3, false).draws.end += 1;
+        pending_pass(&mut passes, None, display, 4, true).depth_stencil = Some((1.0, 0));
+        assert_eq!(passes.len(), 4);
+        assert_eq!(passes[0].draws, 0..1);
+        assert_eq!(passes[0].color, Some([0.0, 0.0, 0.0, 1.0]));
+        assert_eq!(passes[1].target, sky);
+        assert_eq!(passes[1].draws, 1..3);
+        assert_eq!(passes[1].color, Some([1.0; 4]));
+        assert_eq!(passes[1].depth_stencil, Some((0.5, 1)));
+        assert_eq!(passes[2].target, None);
+        assert_eq!(passes[2].draws, 3..4);
+        assert_eq!(passes[2].viewport, display);
+        assert_eq!(passes[2].color, None);
+        assert_eq!(passes[2].depth_stencil, None);
+        assert_eq!(passes[3].color, None);
+        assert_eq!(passes[3].depth_stencil, Some((1.0, 0)));
+    }
+
+    #[test]
+    fn hud_viewport_is_applied_only_on_surfaces_that_can_hold_it() {
+        let hud = [0., 16., 640., 448., 0., 1.];
+        assert_eq!(attachment_bounds(640, 480, hud), (0., 16., 640., 448.));
+        assert_eq!(attachment_bounds(128, 128, hud), (0., 0., 128., 128.));
+        assert_eq!(attachment_bounds(160, 120, hud), (0., 0., 160., 120.));
+    }
 
     #[test]
     fn aspect_fit_viewport_pillarboxes_and_letterboxes() {

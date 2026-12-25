@@ -72,19 +72,28 @@ All four controls are 100% pure Rust, OS-agnostic, and zero-overhead when unset:
     `DUMP_FRAME f=<n> path=<path> size=<w>x<h> non_black=<pct>% mean_rgb=(r,g,b)`.
   - Convert to PNG with `sips -s format png <path.ppm> --out <path.png>` on macOS (or open directly) and inspect with `read_file`.
 - **`B3_DUMP_3D=<draw_idx>:<path.txt>`** (`crates/b3-xbox-d3d8/src/draw.rs`)
-  - On `DrawIndexedVertices` call `<draw_idx>`, writes: render states, bound textures, non-zero `D3D__VertexShaderConstants` (`0x0035FDF8`), uploaded WGSL `wvp` matrix, first 6 vertices with **CPU-transformed clip/NDC coordinates** (`IN_NDC` vs `CLIPPED`), first 12 indices, and generated `vs_wgsl`/`fs_wgsl`.
+  - On `DrawIndexedVertices` call `<draw_idx>`, writes: render states, bound textures, global matrices `0x004D6670..0x004D67B0`, non-zero `D3D__VertexShaderConstants` (`0x0035FDF8`), uploaded WGSL `wvp` matrix, first 6 vertices with **CPU-transformed clip/NDC coordinates** (`IN_NDC` vs `CLIPPED`), first 12 indices, `VS_OBJ +0x100..+0x240` microcode, and generated `vs_wgsl`/`fs_wgsl`.
   - Prints `DUMP_3D draw=<n> path=<path> in_ndc=<k>/<m>`.
 - **`--exit-after-frame <N>`** (or **`B3_EXIT_AFTER_FRAME=<N>`**, `bins/burnout3/src/lifted_shims.rs`)
-  - Exits cleanly with status `0` right after presenting frame `N`.
+  - Exits cleanly with status `0` right after presenting frame `N` (checked inside `rw::RasterShowRaster` at `0x7F10_001C`, not `0x00351090`).
 
-Example unattended garage debug run:
+Fast unattended garage capture (~25–30s; `DrawIndexedVertices(#0..#4000)` fires around `frame ~1520`):
 ```sh
-B3_INPUT_SCRIPT="f400:start,f650:a,f800:a" \
-B3_DUMP_FRAME=1150:target/debug_garage.ppm \
-B3_DUMP_3D=500:target/debug_draw500.txt \
-B3_EXIT_AFTER_FRAME=1160 \
+B3_INPUT_SCRIPT="f1400:start:15,f1500:start:15" \
+B3_DUMP_FRAME=1530:target/debug_garage.ppm \
+B3_DUMP_3D=4000:target/debug_draw4000.txt \
+B3_EXIT_AFTER_FRAME=1550 \
 ./run.sh > target/debug_run.log 2>&1
 ```
+*(Tip: `a` skips intro movies, and navigating `Singleplayer -> Race` reaches 3D scenes faster than World Tour. Always convert `.ppm` with `sips -s format png <in>.ppm --out <out>.png` before inspecting with `read_file`.)*
+
+## Indirect-Call & Camera/D3D8 Tracing Pattern
+When debugging missing or overwritten state (e.g. `D3DDevice_SetTransform`, `RwCameraBeginUpdate`), prefer surgical non-destructive wrappers in `bins/burnout3/src/lifted_shims.rs` over modifying lifted shards:
+1. **Tail-call / vtable wrappers**: For one-line forwarders (like `RwCameraBeginUpdate` at `0x001D9290` → `jmp [cam+0x18]`), resolve the target inside `register_native_va`, print `caller`, object pointer, and inner callback (`[*(0x0041B2FC) + cam + 0x10]` for RW plugin wrappers like `0x001EF850`), then forward via `table.call(ctx, mem, target)` (preserves the caller's return address on `[esp]`).
+2. **Filter known noisy callers**: In high-frequency hooks like `D3DDevice_SetTransform` (`0x0034D410`), explicitly exclude known helper callers (e.g. cubemap renderer `0x0003FFA8 | 0x00040251 | 0x0004063C`) so rare main-scene callers always surface in logs.
+3. **Keep `pDev` (`*(0x0035FB48)`) in sync**: Lifted game code reads retail XDK 5849 `D3DDevice` fields directly (e.g. `sub_00040660` copies `pDev+0x0C60` View, `pDev+0x0CA0` Proj, and `pDev+0x0EE0` Viewport). Any HLE override of a D3D8 setter (`SetViewport`, `SetTransform`, `SetStreamSource`, etc.) must mirror writes back into `pDev` and `D3D__DirtyFlags` (`0x0035FB50`).
+4. **Search all shards for raw offsets**: Use `grep -rn "0x00000C60\|0x00000CA0" generated/lifted/b3-lifted-*/src/` (excluding noisy shards with `grep -v`) to find every direct write/read bypassing the D3D8 API.
+5. **Fast incremental rebuilds**: `generated/lifted/Cargo.toml` compiles `b3-runtime` at `opt-level = 3` and `burnout3` at `opt-level = 2` (keeping `ConvertYUVToSurface_fast` at ~0.5ms/frame during movies). Rebuilding `b3-lifted-runner` after shim edits takes ~2–5s.
 
 ## Known Pitfalls Already Solved
 - **Dispatch registration order:** `register_offline_network_stubs` and `dispatch.bind_manifest` must run **before** `register_lifted` in `bins/burnout3/src/boot.rs` so manifest stubs do not clobber verified overrides.

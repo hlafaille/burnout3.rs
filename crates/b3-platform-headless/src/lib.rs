@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use b3_platform::{
-    AudioSink, BufferId, DrawCall, GamepadState, GpuDevice, InputSource, PipelineDesc, PipelineId,
-    PlatformBackend, ShaderFormatCap, ShaderId, ShaderStage, TextureDesc, TextureId,
+    AudioSink, BufferId, ColorTarget, DrawCall, GamepadState, GpuDevice, InputSource, PipelineDesc,
+    PipelineId, PlatformBackend, ShaderFormatCap, ShaderId, ShaderStage, TextureDesc, TextureId,
     WindowControl, WindowHost,
 };
 
@@ -17,6 +17,7 @@ const MAX_GAMEPAD_PORTS: usize = 4;
 #[derive(Clone, Debug, PartialEq)]
 pub struct RecordedDraw {
     pub call: DrawCall,
+    pub render_target: Option<ColorTarget>,
     pub viewport: [f32; 6],
     pub scissor: (i32, i32, u32, u32),
 }
@@ -43,6 +44,7 @@ impl WindowHost for HeadlessWindow {
 
 struct HeadlessGpu {
     framebuffer: Vec<u8>,
+    render_target: Option<ColorTarget>,
     last_clear_color: [f32; 4],
     last_clear_depth: f32,
     last_clear_stencil: u8,
@@ -66,6 +68,7 @@ impl HeadlessGpu {
             .expect("framebuffer dimensions overflow usize");
         Self {
             framebuffer: vec![0; pixel_bytes],
+            render_target: None,
             last_clear_color: [0.0; 4],
             last_clear_depth: 1.0,
             last_clear_stencil: 0,
@@ -153,17 +156,32 @@ impl GpuDevice for HeadlessGpu {
         PipelineId(id)
     }
 
+    fn set_render_target(&mut self, target: Option<ColorTarget>) {
+        self.render_target = target;
+    }
+
     fn clear_color(&mut self, rgba: [f32; 4]) {
-        self.last_clear_color = rgba;
+        let dst = if let Some(ColorTarget { texture: id, layer }) = self.render_target {
+            let desc = self.textures[&id.0];
+            let bytes = self
+                .texture_data
+                .entry(id.0)
+                .or_default()
+                .entry(layer * desc.mip_levels)
+                .or_default();
+            bytes.resize(desc.width as usize * desc.height as usize * 4, 0);
+            bytes
+        } else {
+            self.last_clear_color = rgba;
+            &mut self.framebuffer
+        };
         let pixel = [
             float_to_unorm8(rgba[0]),
             float_to_unorm8(rgba[1]),
             float_to_unorm8(rgba[2]),
             float_to_unorm8(rgba[3]),
         ];
-        for chunk in self.framebuffer.chunks_exact_mut(4) {
-            chunk.copy_from_slice(&pixel);
-        }
+        dst.as_chunks_mut::<4>().0.fill(pixel);
     }
 
     fn clear_depth_stencil(&mut self, depth: f32, stencil: u8) {
@@ -190,6 +208,7 @@ impl GpuDevice for HeadlessGpu {
     fn draw(&mut self, call: &DrawCall) {
         self.recorded_draws.push(RecordedDraw {
             call: call.clone(),
+            render_target: self.render_target,
             viewport: self.viewport,
             scissor: self.scissor,
         });
@@ -345,6 +364,29 @@ mod tests {
     };
 
     #[test]
+    fn clearing_a_texture_does_not_clear_the_display() {
+        let mut gpu = HeadlessGpu::new(8, 8);
+        gpu.clear_color([1.0; 4]);
+        let original = gpu.frame_checksum();
+        let id = gpu.create_texture(TextureDesc {
+            width: 2,
+            height: 4,
+            format: b3_platform::TextureFormat::DisplayColor,
+            mip_levels: 1,
+        });
+        gpu.set_render_target(Some(ColorTarget {
+            texture: id,
+            layer: 0,
+        }));
+        gpu.clear_color([0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(gpu.frame_checksum(), original);
+        assert_eq!(gpu.texture_data[&id.0][&0], [0, 0, 0, 255].repeat(8));
+        gpu.set_render_target(None);
+        gpu.clear_color([0.0; 4]);
+        assert_ne!(gpu.frame_checksum(), original);
+    }
+
+    #[test]
     fn headless_backend_records_frame_checksum_audio_and_scripted_input() {
         let mut backend = HeadlessBackend::new(640, 480);
         let empty_hash = backend.frame_checksum();
@@ -417,6 +459,7 @@ mod tests {
         gpu.set_scissor(10, 20, 100, 80);
 
         let call = DrawCall {
+            samplers: Vec::new(),
             pipeline,
             vertex_buffer: vbuf,
             index_buffer: None,

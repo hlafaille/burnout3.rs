@@ -2,7 +2,8 @@
 
 use std::sync::Arc;
 
-use b3_runtime::{Abi, DispatchTable, read_stack_arg, return_with_abi};
+use b3_gpu_bridge::encoder::GuestSurface;
+use b3_runtime::{Abi, DispatchTable, GuestMemory, read_stack_arg, return_with_abi};
 
 use crate::resources::{
     D3D_RESOURCE_HEADER_SIZE, alloc_guest_region, surface_byte_len, write_d3d_resource_header,
@@ -10,15 +11,63 @@ use crate::resources::{
 use crate::{D3d8Context, D3dResourceInfo, PUSHBUFFER_RING_SIZE};
 
 const D3DDEVICE_STRUCT_SIZE: usize = 0x24A0;
-const D3DCLEAR_TARGET: u32 = 0x0000_0001;
-const D3DCLEAR_ZBUFFER: u32 = 0x0000_0002;
-const D3DCLEAR_STENCIL: u32 = 0x0000_0004;
+// Xbox Clear uses separate RGBA bits and the low two bits for depth/stencil.
+const D3DCLEAR_TARGET: u32 = 0xF0;
+const D3DCLEAR_ZBUFFER: u32 = 0x01;
+const D3DCLEAR_STENCIL: u32 = 0x02;
 const S_OK: u32 = 0;
 
 /// Offset of `m_pPush` inside the guest `D3DDevice` struct.
 pub const D3DDEVICE_PUSH_OFFSET: u32 = 0x00;
 /// Offset of `m_pPushLimit` inside the guest `D3DDevice` struct.
 pub const D3DDEVICE_PUSH_LIMIT_OFFSET: u32 = 0x04;
+
+/// A linear scene surface can match the back buffer dimensions and still
+/// be sampled by a subsequent pass. Only the actual back buffer is displayed.
+fn offscreen_target(mem: &GuestMemory, rt: u32, back_buffer: u32) -> Option<(GuestSurface, u32)> {
+    if rt == 0 || rt == back_buffer || mem.read_u32(rt).ok()? & 0x0007_0000 != 0x0005_0000 {
+        return None;
+    }
+    let data = mem.read_u32(rt.checked_add(4)?).ok()?;
+    let format = mem.read_u32(rt.checked_add(12)?).ok()?;
+    let size = mem.read_u32(rt.checked_add(16)?).ok()?;
+    if data == 0 || format == 0 {
+        return None;
+    }
+    let (width, height) = if size != 0 {
+        ((size & 0xFFF) + 1, ((size >> 12) & 0xFFF) + 1)
+    } else {
+        (1 << ((format >> 20) & 15), 1 << ((format >> 24) & 15))
+    };
+    if width > 4096 || height > 4096 {
+        return None;
+    }
+    // A face has its own Data pointer and a parent cube at +0x14. XDK 5849
+    // stores the six single-level A8R8G8B8 faces consecutively.
+    if format & 4 != 0 && (format >> 8) & 0xff == 6 && (format >> 16) & 15 == 1 && width == height {
+        let parent = mem.read_u32(rt.checked_add(20)?).ok()?;
+        if parent != 0 && mem.read_u32(parent).ok()? & 0x70000 == 0x40000 {
+            let base = mem.read_u32(parent.checked_add(4)?).ok()?;
+            let bytes = width * height * 4;
+            if base != 0
+                && let Some(delta) = data.checked_sub(base)
+                && delta.is_multiple_of(bytes)
+                && delta / bytes < 6
+            {
+                return Some((
+                    GuestSurface {
+                        data: base,
+                        width,
+                        height,
+                        cube: true,
+                    },
+                    delta / bytes,
+                ));
+            }
+        }
+    }
+    Some((GuestSurface::flat(data, width, height), 0))
+}
 
 /// Registers all device-lifecycle and frame-control shims into `table`.
 pub fn register(table: &mut DispatchTable, ctx: Arc<D3d8Context>) {
@@ -93,6 +142,7 @@ pub fn register(table: &mut DispatchTable, ctx: Arc<D3d8Context>) {
                 st.push_limit_va = push_limit_va;
                 st.last_consumed_push_va = push_base_va;
                 st.back_buffer_va = bb_va;
+                st.render_target_va = bb_va;
                 st.depth_stencil_va = ds_va;
                 let dummy_ps_va = alloc_guest_region(&mut st, mem, 0x100, 16);
                 let dummy_dma_va = alloc_guest_region(&mut st, mem, 0x100, 16);
@@ -179,13 +229,28 @@ pub fn register(table: &mut DispatchTable, ctx: Arc<D3d8Context>) {
                 // (pRenderTarget, pNewZStencil)
                 let rt_va = read_stack_arg(cpu, mem, 0)?;
                 let ds_va = read_stack_arg(cpu, mem, 1)?;
+                crate::pushbuffer::flush_pending_guest_pushbuffer(mem, &c)?;
                 let mut st = c.state.lock().unwrap();
-                if rt_va != 0 {
-                    st.back_buffer_va = rt_va;
+                // The XDK keeps the current color surface on NULL, but detaches
+                // depth on NULL. Lifted code also reads and writes these fields.
+                let device = st.p_device_va;
+                let color = if rt_va != 0 {
+                    rt_va
+                } else if device != 0 {
+                    mem.read_u32(device + 0x1A04)?
+                } else {
+                    st.render_target_va
+                };
+                if device != 0 {
+                    mem.write_u32(device + 0x1A04, color)?;
+                    mem.write_u32(device + 0x1A08, ds_va)?;
                 }
-                if ds_va != 0 {
-                    st.depth_stencil_va = ds_va;
-                }
+                st.render_target_va = color;
+                st.depth_stencil_va = ds_va;
+                let target = offscreen_target(mem, color, st.back_buffer_va);
+                let mut bridge = c.bridge.lock().unwrap();
+                let mut gpu = c.gpu.lock().unwrap();
+                bridge.set_render_target(&mut *gpu, target);
                 return_with_abi(cpu, mem, Abi::Stdcall { stack_bytes: 8 }, S_OK)?;
                 Ok(())
             }),
@@ -243,13 +308,15 @@ pub fn register(table: &mut DispatchTable, ctx: Arc<D3d8Context>) {
             "D3DDevice_Present",
             Arc::new(move |cpu, mem, _| {
                 // (pSourceRect, pDestRect, hDestWindowOverride, pDirtyRegion)
-                {
+                crate::pushbuffer::flush_pending_guest_pushbuffer(mem, &c)?;
+                let viewport = {
                     let mut st = c.state.lock().unwrap();
                     st.frame_count = st.frame_count.saturating_add(1);
-                }
+                    st.viewport
+                };
                 let mut bridge = c.bridge.lock().unwrap();
                 let mut gpu = c.gpu.lock().unwrap();
-                bridge.present(&mut *gpu);
+                bridge.present_with_viewport(&mut *gpu, viewport);
 
                 return_with_abi(cpu, mem, Abi::Stdcall { stack_bytes: 16 }, S_OK)?;
                 Ok(())
@@ -263,13 +330,15 @@ pub fn register(table: &mut DispatchTable, ctx: Arc<D3d8Context>) {
             "D3DDevice_Swap",
             Arc::new(move |cpu, mem, _| {
                 // (Flags)
-                {
+                crate::pushbuffer::flush_pending_guest_pushbuffer(mem, &c)?;
+                let viewport = {
                     let mut st = c.state.lock().unwrap();
                     st.frame_count = st.frame_count.saturating_add(1);
-                }
+                    st.viewport
+                };
                 let mut bridge = c.bridge.lock().unwrap();
                 let mut gpu = c.gpu.lock().unwrap();
-                bridge.present(&mut *gpu);
+                bridge.present_with_viewport(&mut *gpu, viewport);
 
                 return_with_abi(cpu, mem, Abi::Stdcall { stack_bytes: 4 }, S_OK)?;
                 Ok(())
@@ -285,6 +354,7 @@ pub fn register(table: &mut DispatchTable, ctx: Arc<D3d8Context>) {
                 // (pViewport)
                 let vp_va = read_stack_arg(cpu, mem, 0)?;
                 if vp_va != 0 {
+                    crate::pushbuffer::flush_pending_guest_pushbuffer(mem, &c)?;
                     let x = mem.read_u32(vp_va)? as f32;
                     let y = mem.read_u32(vp_va.wrapping_add(4))? as f32;
                     let w = mem.read_u32(vp_va.wrapping_add(8))? as f32;

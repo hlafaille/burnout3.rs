@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use b3_runtime::{CpuContext, DispatchTable, ExecTrap, GuestMemory, SymbolManifest};
+use b3_runtime::{CpuContext, DispatchTable, ExecTrap, GuestMemory, MemFault, SymbolManifest};
 use b3_xbe::XbeImage;
 use b3_xiso::{VirtualFileSystem, XisoReader};
 
@@ -131,41 +131,111 @@ pub fn run_lifted_cli(entrypoints: LiftedEntrypoints) -> ExitCode {
     }
 }
 
+/// HLE device creation bypasses installation of the RenderWare driver standards.
+/// Use the lifted callbacks from sub_001DE190, leaving any plugin overrides intact.
+/// Only RasterShowRaster needs the host presentation and virtual input hook.
+fn install_camera_standards(mem: &GuestMemory) -> Result<(), MemFault> {
+    const STANDARDS: u32 = 0x0075_92E8;
+    for (slot, callback) in [
+        (1, 0x001D_D910),  // CameraBeginUpdate
+        (4, 0x001D_CB70),  // RasterCreate
+        (10, 0x001D_DAE0), // CameraEndUpdate
+        (12, 0x001D_CF50), // RasterSubRaster
+        (20, 0x7F10_001C), // RasterShowRaster
+    ] {
+        let addr = STANDARDS + slot * 4;
+        if mem.read_u32(addr)? == 0 {
+            mem.write_u32(addr, callback)?;
+        }
+    }
+    Ok(())
+}
+
+/// The cubemap save/restore code and sub_00040660 access the device fields
+/// directly. Mirror the retail setters before forwarding to the host renderer.
+fn register_camera_setters(dispatch: &mut DispatchTable) {
+    assert!(
+        dispatch.bind_va_to_symbol(0x7F10_0024, "D3DDevice_SetViewport"),
+        "D3DDevice_SetViewport shim not registered"
+    );
+    dispatch.register_native_va(
+        0x0034_D530,
+        "d3d8::SetViewport",
+        Arc::new(|ctx, mem, table| {
+            let vp = b3_runtime::read_stack_arg(ctx, mem, 0)?;
+            let p_dev = mem.read_u32(0x0035_FB48)?;
+            if vp != 0 && p_dev != 0 {
+                // sub_00040660 reads the complete D3DVIEWPORT8 from the device.
+                let mut viewport = [0; 24];
+                mem.read_bytes(vp, &mut viewport)?;
+                mem.write_bytes(p_dev.wrapping_add(0x0EE0), &viewport)?;
+                let flags = mem.read_u32(0x0035_FB50)?;
+                mem.write_u32(0x0035_FB50, flags | 0x100)?;
+            }
+            table.call(ctx, mem, 0x7F10_0024)
+        }),
+    );
+    assert!(
+        dispatch.bind_va_to_symbol(0x7F10_0034, "D3DDevice_SetTransform"),
+        "D3DDevice_SetTransform shim not registered"
+    );
+    dispatch.register_native_va(
+        0x0034_D410,
+        "d3d8::SetTransform",
+        Arc::new(|ctx, mem, table| {
+            let state = b3_runtime::read_stack_arg(ctx, mem, 0)?;
+            let p_mat = b3_runtime::read_stack_arg(ctx, mem, 1)?;
+            let p_dev = mem.read_u32(0x0035_FB48)?;
+            if p_dev != 0 && p_mat != 0 && state < 4 {
+                let mut matrix = [0; 64];
+                mem.read_bytes(p_mat, &mut matrix)?;
+                mem.write_bytes(p_dev.wrapping_add(0x0C60 + state * 64), &matrix)?;
+                let flags = mem.read_u32(0x0035_FB50)?;
+                let bit = mem.read_u32(0x0035_BEB4 + state * 4)?;
+                mem.write_u32(0x0035_FB50, flags | bit)?;
+            }
+            table.call(ctx, mem, 0x7F10_0034)
+        }),
+    );
+}
+
+/// Fast XDK setters can write only to the pushbuffer. Keep the CPU-readable
+/// constant bank in sync for the programmable shader fallback and draw dumps.
+fn mirror_vertex_constants(
+    mem: &GuestMemory,
+    reg: u32,
+    data: u32,
+    dwords: u32,
+) -> Result<(), MemFault> {
+    if reg >= 192 || data == 0 || dwords == 0 {
+        return Ok(());
+    }
+    let size = dwords.min((192 - reg) * 4) as usize * 4;
+    let mut buf = [0; 192 * 16];
+    mem.read_bytes(data, &mut buf[..size])?;
+    mem.write_bytes(0x0035_FDF8 + reg * 16, &buf[..size])?;
+    Ok(())
+}
+
+/// A raw XDK pass can leave the cursor null. Both lazy setters are called
+/// before lifted packet writers, which dereference it without a null check.
+fn restore_push_cursor(mem: &GuestMemory, device: u32) -> Result<(), MemFault> {
+    if device != 0 && mem.read_u32(device)? == 0 {
+        let base = mem.read_u32(device.wrapping_add(0x24))?;
+        let limit = mem.read_u32(device.wrapping_add(0x04))?;
+        if base != 0 && limit > base {
+            mem.write_u32(device, base)?;
+        }
+    }
+    Ok(())
+}
+
 /// Registers all lifted shards plus verified retail XDK 1.0.5849 bringup shims.
 pub fn register_bringup_shims(dispatch: &mut DispatchTable, entrypoints: &LiftedEntrypoints) {
     (entrypoints.register_all)(dispatch);
     assert!(
-        dispatch.bind_va_to_symbol(0x7F10_0014, "D3DDevice_Clear"),
+        dispatch.bind_va_to_symbol(0x0034_C2E0, "D3DDevice_Clear"),
         "D3DDevice_Clear shim not registered"
-    );
-    dispatch.register_native_va(
-        0x0034C2E0,
-        "d3d8::D3DDevice_Clear_trace",
-        Arc::new(|ctx, mem, table| {
-            static CNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            let c = CNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if c < 5 || c % 200 == 0 {
-                let s53c = mem.read_u32(0x004115E8u32.wrapping_add(0x53C)).unwrap_or(0);
-                let st24 = if s53c != 0 {
-                    mem.read_u32(s53c.wrapping_add(0x24)).unwrap_or(0)
-                } else {
-                    0
-                };
-                let st24_h = if s53c != 0 && st24 <= 16 {
-                    let b = mem.read_u8(0x001CE908u32.wrapping_add(st24)).unwrap_or(0) as u32;
-                    mem.read_u32(0x001CE8E8u32.wrapping_add(b * 4)).unwrap_or(0)
-                } else {
-                    0
-                };
-                let s238 = mem.read_u32(0x004D4008u32.wrapping_add(0x238)).unwrap_or(0);
-                let s5f0 = mem.read_u32(0x004115E8u32.wrapping_add(0x5F0)).unwrap_or(0);
-                let s544 = mem.read_u32(0x004115E8u32.wrapping_add(0x544)).unwrap_or(0);
-                eprintln!(
-                    "TRACE Clear(#{c}) s238={s238} s5f0={s5f0} s544={s544} s53c={s53c:#010X} st24={st24} h={st24_h:#010X}"
-                );
-            }
-            table.call(ctx, mem, 0x7F10_0014)
-        }),
     );
     assert!(
         dispatch.bind_va_to_symbol(0x7F10_0008, "D3DDevice_Swap"),
@@ -175,17 +245,10 @@ pub fn register_bringup_shims(dispatch: &mut DispatchTable, entrypoints: &Lifted
     let swap_count_cb = Arc::clone(&swap_count);
     dispatch.register_native_va(
         0x00351090,
-        "d3d8::D3DDevice_Swap_trace",
+        "d3d8::D3DDevice_Swap",
         Arc::new(move |ctx, mem, table| {
-            let flags = b3_runtime::read_stack_arg(ctx, mem, 0)?;
-            let caller = b3_runtime::read_ret_addr(ctx, mem)?;
             let frame = swap_count_cb.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             b3_xbox_xpp::set_virtual_frame(frame);
-            if frame <= 10 || frame % 60 == 0 {
-                eprintln!(
-                    "TRACE D3DDevice_Swap(frame={frame}, flags={flags:#x}) caller={caller:#010X}"
-                );
-            }
             let res = table.call(ctx, mem, 0x7F10_0008);
             let limit = EXIT_AFTER_FRAME.load(std::sync::atomic::Ordering::Relaxed);
             if limit > 0 && frame >= limit {
@@ -249,15 +312,6 @@ pub fn register_bringup_shims(dispatch: &mut DispatchTable, entrypoints: &Lifted
         Arc::new(|ctx, mem, table| {
             let stage = b3_runtime::read_stack_arg(ctx, mem, 0)?;
             let p_tex = b3_runtime::read_stack_arg(ctx, mem, 1)?;
-            static CNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            if p_tex != 0 && CNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 30 {
-                let common = mem.read_u32(p_tex).unwrap_or(0);
-                let data_ptr = mem.read_u32(p_tex.wrapping_add(4)).unwrap_or(0);
-                let fmt_dw = mem.read_u32(p_tex.wrapping_add(12)).unwrap_or(0);
-                eprintln!(
-                    "TRACE REAL SetTexture(st={stage}, p={p_tex:#010X}, common={common:#010X}, data={data_ptr:#010X}, fmt={fmt_dw:#010X})"
-                );
-            }
             let p_dev = mem.read_u32(0x0035FB48).unwrap_or(0);
             if p_dev != 0 && stage < 4 {
                 let _ = mem.write_u32(p_dev.wrapping_add(0x0F88 + stage * 4), p_tex);
@@ -267,11 +321,8 @@ pub fn register_bringup_shims(dispatch: &mut DispatchTable, entrypoints: &Lifted
     );
     dispatch.register_native_va(
         0x00351490,
-        "d3d8::D3DDevice_MakeSpace_trace",
+        "d3d8::D3DDevice_MakeSpace",
         Arc::new(|ctx, mem, _| {
-            let caller = b3_runtime::read_ret_addr(ctx, mem)?;
-            let sz = b3_runtime::read_stack_arg(ctx, mem, 0)?;
-            eprintln!("TRACE D3DDevice_MakeSpace(sz={sz:#x}) caller={caller:#010X}");
             let p_dev = mem.read_u32(0x0035FB48).unwrap_or(0);
             let push_base = if p_dev != 0 {
                 mem.read_u32(p_dev).unwrap_or(0x7000_3000)
@@ -286,55 +337,17 @@ pub fn register_bringup_shims(dispatch: &mut DispatchTable, entrypoints: &Lifted
         dispatch.bind_va_to_symbol(0x7F10_0018, "D3DDevice_DrawVerticesUP"),
         "D3DDevice_DrawVerticesUP shim not registered"
     );
-    let draw_count = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let draw_count_cb = Arc::clone(&draw_count);
-    let last_tex_va = Arc::new(std::sync::atomic::AtomicU32::new(0));
-    let last_tex_cb1 = Arc::clone(&last_tex_va);
-    let last_tex_cb2 = Arc::clone(&last_tex_va);
+    let trace_up = std::env::var_os("B3_TRACE_UP").is_some();
     dispatch.register_native_va(
-        0x0034FD80,
-        "d3d8::D3DDevice_DrawVerticesUP_trace",
+        0x0034_FD80,
+        "d3d8::D3DDevice_DrawVerticesUP",
         Arc::new(move |ctx, mem, table| {
-            let _prim = b3_runtime::read_stack_arg(ctx, mem, 0)?;
-            let vcount = b3_runtime::read_stack_arg(ctx, mem, 1)?;
-            let p_data = b3_runtime::read_stack_arg(ctx, mem, 2)?;
-            let stride = b3_runtime::read_stack_arg(ctx, mem, 3)?;
-            let n = draw_count_cb.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-            if std::env::var_os("B3_TRACE_UP").is_some()
-                && (n == 600 || (n > 400 && vcount > 4 && n % 20 == 0))
-            {
-                let lt = last_tex_cb1.load(std::sync::atomic::Ordering::Relaxed);
-                let p_ras = mem.read_u32(0x004A1B78).unwrap_or(0);
-                let fmt_ras = if p_ras != 0 {
-                    mem.read_u32(p_ras.wrapping_add(12)).unwrap_or(0)
-                } else {
-                    0
-                };
-                let fmt_lt = if lt != 0 {
-                    mem.read_u32(lt.wrapping_add(12)).unwrap_or(0)
-                } else {
-                    0
-                };
-                eprintln!(
-                    "TRACE UP #{n} vc={vcount} st={stride} data={p_data:#010X} ras={p_ras:#010X}(fmt={fmt_ras:#010X}) lt={lt:#010X}(fmt={fmt_lt:#010X})"
-                );
-            }
-            if n > 2000 && n < 2400 && stride == 24 && vcount <= 12 {
-                let p_ras = mem.read_u32(0x004A1B78).unwrap_or(0);
-                let fmt_ras = if p_ras != 0 {
-                    mem.read_u32(p_ras.wrapping_add(12)).unwrap_or(0)
-                } else {
-                    0
-                };
-                let x0 = f32::from_bits(mem.read_u32(p_data).unwrap_or(0));
-                let y0 = f32::from_bits(mem.read_u32(p_data + 4).unwrap_or(0));
-                let x1 = f32::from_bits(mem.read_u32(p_data + 24 * (vcount - 1)).unwrap_or(0));
-                let y1 = f32::from_bits(mem.read_u32(p_data + 24 * (vcount - 1) + 4).unwrap_or(0));
-                if (x1 - x0).abs() > 200.0 && (y1 - y0).abs() > 60.0 {
-                    eprintln!(
-                        "TRACE BIG_QUAD #{n} vc={vcount} ({x0:.0},{y0:.0})->({x1:.0},{y1:.0}) ras={p_ras:#010X}(fmt={fmt_ras:#010X})"
-                    );
-                }
+            if trace_up {
+                let vcount = b3_runtime::read_stack_arg(ctx, mem, 1)?;
+                let p_data = b3_runtime::read_stack_arg(ctx, mem, 2)?;
+                let stride = b3_runtime::read_stack_arg(ctx, mem, 3)?;
+                let raster = mem.read_u32(0x004A_1B78).unwrap_or(0);
+                eprintln!("DrawVerticesUP vc={vcount} stride={stride} data={p_data:#010X} raster={raster:#010X}");
             }
             table.call(ctx, mem, 0x7F10_0018)
         }),
@@ -357,159 +370,48 @@ pub fn register_bringup_shims(dispatch: &mut DispatchTable, entrypoints: &Lifted
             if p_dev != 0 && stage < 4 {
                 let _ = mem.write_u32(p_dev.wrapping_add(0x0F98 + stage * 4), p_pal);
             }
-            let _ = (&last_tex_cb2, p_pal);
             table.call(ctx, mem, 0x7F10_002C)
         }),
     );
-    assert!(
-        dispatch.bind_va_to_symbol(0x7F10_0020, "D3DDevice_SetVertexShader"),
-        "D3DDevice_SetVertexShader shim not registered"
-    );
-    // D3DDevice_SetVertexShaderConstantNotInlineFast (0x0034F9A0):
-    // ecx = Register, edx = pConstantData, [esp+4] = ConstantCount in DWORDs (stdcall(4)).
-    dispatch.register_native_va(
-        0x0034F9A0,
-        "d3d8::D3DDevice_SetVertexShaderConstantNotInlineFast",
-        Arc::new(|ctx, mem, _| {
-            let reg = ctx.ecx;
-            let p_data = ctx.edx;
-            let dwords = b3_runtime::read_stack_arg(ctx, mem, 0).unwrap_or(0);
-            static SEEN: std::sync::OnceLock<
-                std::sync::Mutex<std::collections::HashSet<(u32, u32)>>,
-            > = std::sync::OnceLock::new();
-            let set = SEEN.get_or_init(Default::default);
-            if let Ok(mut s) = set.lock()
-                && s.insert((reg, dwords))
-            {
-                let f0 = f32::from_bits(mem.read_u32(p_data).unwrap_or(0));
-                let f1 = f32::from_bits(mem.read_u32(p_data + 4).unwrap_or(0));
-                let f2 = f32::from_bits(mem.read_u32(p_data + 8).unwrap_or(0));
-                let f3 = f32::from_bits(mem.read_u32(p_data + 12).unwrap_or(0));
-                eprintln!(
-                    "TRACE SetVSC_NIF reg={reg}({reg:#x}) dwords={dwords} p={p_data:#010X} [{f0:.3}, {f1:.3}, {f2:.3}, {f3:.3}]"
-                );
-            }
-            if reg < 192 && p_data != 0 && dwords > 0 {
-                let max_bytes = ((192 - reg) as usize) * 16;
-                let nbytes = (dwords as usize).saturating_mul(4).min(max_bytes);
-                let mut buf = vec![0u8; nbytes];
-                if mem.read_bytes(p_data, &mut buf).is_ok() {
-                    let _ = mem.write_bytes(0x0035FDF8u32.wrapping_add(reg << 4), &buf);
-                }
-            }
-            b3_runtime::return_with_abi(ctx, mem, b3_runtime::Abi::Stdcall { stack_bytes: 4 }, 0)?;
-            Ok(())
-        }),
-    );
-    assert!(
-        dispatch.bind_va_to_symbol(0x7F10_0024, "D3DDevice_SetViewport"),
-        "D3DDevice_SetViewport shim not registered"
-    );
-    dispatch.register_native_va(
-        0x0034D530,
-        "d3d8::SetViewport_trace",
-        Arc::new(|ctx, mem, table| {
-            let vp = b3_runtime::read_stack_arg(ctx, mem, 0)?;
-            if vp != 0 {
-                let x = mem.read_u32(vp).unwrap_or(0);
-                let y = mem.read_u32(vp + 4).unwrap_or(0);
-                let w = mem.read_u32(vp + 8).unwrap_or(0);
-                let h = mem.read_u32(vp + 12).unwrap_or(0);
-                let minz = mem.read_u32(vp + 16).unwrap_or(0);
-                let maxz = mem.read_u32(vp + 20).unwrap_or(0x3F80_0000);
-                // Keep retail XDK 5849 pDev->m_Viewport (+0x0EE0) in sync so 0x00040660 works.
-                let p_dev = mem.read_u32(0x0035FB48).unwrap_or(0);
-                if p_dev != 0 {
-                    let base = p_dev.wrapping_add(0x0EE0);
-                    let _ = mem.write_u32(base, x);
-                    let _ = mem.write_u32(base + 4, y);
-                    let _ = mem.write_u32(base + 8, w);
-                    let _ = mem.write_u32(base + 12, h);
-                    let _ = mem.write_u32(base + 16, minz);
-                    let _ = mem.write_u32(base + 20, maxz);
-                }
-                static CNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-                if CNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 5 {
-                    eprintln!("TRACE D3DDevice_SetViewport(x={x}, y={y}, w={w}, h={h})");
-                }
-            }
-            table.call(ctx, mem, 0x7F10_0024)
-        }),
-    );
-    // D3DDevice_SetTransform (0x0034D410, stdcall(8)): updates pDev->m_Transform[state] (+0x0C60)
-    // AND mirrors into HLE state so View/Proj/World stay 100% synced.
-    assert!(
-        dispatch.bind_va_to_symbol(0x7F10_0034, "D3DDevice_SetTransform"),
-        "D3DDevice_SetTransform shim not registered"
-    );
-    dispatch.register_native_va(
-        0x0034D410,
-        "d3d8::D3DDevice_SetTransform_real",
-        Arc::new(|ctx, mem, table| {
-            let state = b3_runtime::read_stack_arg(ctx, mem, 0).unwrap_or(0);
-            let p_mat = b3_runtime::read_stack_arg(ctx, mem, 1).unwrap_or(0);
-            let p_dev = mem.read_u32(0x0035FB48).unwrap_or(0);
-            if p_dev != 0 && p_mat != 0 && state < 4 {
-                let mut buf = [0u8; 64];
-                if mem.read_bytes(p_mat, &mut buf).is_ok() {
-                    let dst = p_dev.wrapping_add(0x0C60 + (state << 6));
-                    let _ = mem.write_bytes(dst, &buf);
-                }
-                let flags = mem.read_u32(0x0035FB50).unwrap_or(0);
-                let bit = mem
-                    .read_u32(0x0035BEB4u32.wrapping_add(state << 2))
-                    .unwrap_or(0);
-                let _ = mem.write_u32(0x0035FB50, flags | bit);
-            }
-            static CNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            static NON_CUBE_CNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            let n = CNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let caller = b3_runtime::read_ret_addr(ctx, mem).unwrap_or(0);
-            let is_cube = matches!(caller, 0x0003FFA8 | 0x00040251 | 0x0004063C);
-            if n < 10 || (!is_cube && NON_CUBE_CNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20) {
-                let r = |off: u32| f32::from_bits(mem.read_u32(p_mat.wrapping_add(off)).unwrap_or(0));
-                eprintln!(
-                    "TRACE SetTransform(#{n} st={state}) caller={caller:#010X} r0=[{:.3},{:.3},{:.3},{:.3}] r3=[{:.3},{:.3},{:.3},{:.3}]",
-                    r(0), r(4), r(8), r(12), r(48), r(52), r(56), r(60)
-                );
-            }
-            table.call(ctx, mem, 0x7F10_0034)
-        }),
-    );
-    // RwCameraBeginUpdate (0x001D9290): tail-calls [cam + 0x18]. Trace to see what callback runs.
-    dispatch.register_native_va(
-        0x001D9290,
-        "rw::RwCameraBeginUpdate_trace",
-        Arc::new(|ctx, mem, table| {
-            let cam = b3_runtime::read_stack_arg(ctx, mem, 0).unwrap_or(0);
-            let cb = if cam != 0 {
-                mem.read_u32(cam.wrapping_add(0x18)).unwrap_or(0)
-            } else {
-                0
-            };
-            static CNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            let n = CNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if n < 5 || (cam != 0x0101D330 && n < 40) {
-                let caller = b3_runtime::read_ret_addr(ctx, mem).unwrap_or(0);
-                let inner_base = mem.read_u32(0x0041B2FC).unwrap_or(0);
-                let inner_cb = if cb == 0x001EF850 && inner_base != 0 {
-                    mem.read_u32(inner_base.wrapping_add(cam).wrapping_add(0x10)).unwrap_or(0)
-                } else {
-                    0
+    // Fastcall setters use ecx = register, edx = data. NotInlineFast takes
+    // one additional stack argument counting DWORDs instead of vectors.
+    for (va, name, words) in [
+        (
+            0x0034_F840,
+            "d3d8::D3DDevice_SetVertexShaderConstant1",
+            Some(4),
+        ),
+        (
+            0x0034_F8A0,
+            "d3d8::D3DDevice_SetVertexShaderConstant1Fast",
+            Some(4),
+        ),
+        (
+            0x0034_F8F0,
+            "d3d8::D3DDevice_SetVertexShaderConstant4",
+            Some(16),
+        ),
+        (
+            0x0034_F9A0,
+            "d3d8::D3DDevice_SetVertexShaderConstantNotInlineFast",
+            None,
+        ),
+    ] {
+        dispatch.register_native_va(
+            va,
+            name,
+            Arc::new(move |ctx, mem, _| {
+                let (dwords, stack_bytes) = match words {
+                    Some(count) => (count, 0),
+                    None => (b3_runtime::read_stack_arg(ctx, mem, 0)?, 4),
                 };
-                eprintln!(
-                    "TRACE RwCameraBeginUpdate(#{n}) caller={caller:#010X} cam={cam:#010X} cb={cb:#010X} inner_cb={inner_cb:#010X}"
-                );
-            }
-            if cb == 0 {
-                b3_runtime::return_with_abi(ctx, mem, b3_runtime::Abi::Cdecl, 0)?;
-                return Ok(());
-            }
-            ctx.eax = cam;
-            ctx.eip = cb;
-            table.call(ctx, mem, cb)
-        }),
-    );
+                mirror_vertex_constants(mem, ctx.ecx, ctx.edx, dwords)?;
+                b3_runtime::return_with_abi(ctx, mem, b3_runtime::Abi::Stdcall { stack_bytes }, 0)?;
+                Ok(())
+            }),
+        );
+    }
+    register_camera_setters(dispatch);
     dispatch.register_native_va(
         0x0034CAF0,
         "d3d8::D3DDevice_GetDisplayMode",
@@ -548,36 +450,9 @@ pub fn register_bringup_shims(dispatch: &mut DispatchTable, entrypoints: &Lifted
         0x00358FB0,
         "d3d8::LazySetState_core",
         Arc::new(|ctx, mem, _| {
-            let caller = b3_runtime::read_ret_addr(ctx, mem).unwrap_or(0);
-            let flags = mem.read_u32(0x0035FB50).unwrap_or(0);
-            let _ = mem.write_u32(0x0035FB50, flags & 0xC000_0070);
-            let p_dev = mem.read_u32(0x0035FB48).unwrap_or(0);
-            static LOGGED_CALLER: std::sync::atomic::AtomicBool =
-                std::sync::atomic::AtomicBool::new(false);
-            if p_dev != 0 {
-                let m_push = mem.read_u32(p_dev).unwrap_or(0);
-                let m_lim = mem.read_u32(p_dev.wrapping_add(0x04)).unwrap_or(0);
-                let m_base = mem.read_u32(p_dev.wrapping_add(0x24)).unwrap_or(0);
-                if m_push == 0 || m_lim == 0 || !LOGGED_CALLER.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                    static LOGGED_ZERO: std::sync::atomic::AtomicU32 =
-                        std::sync::atomic::AtomicU32::new(0);
-                    if LOGGED_ZERO.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 5 {
-                        eprintln!(
-                            "TRACE LazySetState_core caller={caller:#010X} p_dev={p_dev:#010X} m_push={m_push:#010X} m_base={m_base:#010X} m_lim={m_lim:#010X} flags={flags:#010X}"
-                        );
-                    }
-                }
-                if m_push == 0 {
-                    let safe_base = if m_base != 0 { m_base } else { 0x7000_3000 };
-                    let safe_lim = if m_lim > safe_base {
-                        m_lim
-                    } else {
-                        safe_base.wrapping_add(0x0020_0000)
-                    };
-                    let _ = mem.write_u32(p_dev, safe_base);
-                    let _ = mem.write_u32(p_dev.wrapping_add(0x04), safe_lim);
-                }
-            }
+            let flags = mem.read_u32(0x0035_FB50)?;
+            mem.write_u32(0x0035_FB50, flags & 0xC000_0070)?;
+            restore_push_cursor(mem, mem.read_u32(0x0035_FB48)?)?;
             b3_runtime::return_with_abi(ctx, mem, b3_runtime::Abi::Stdcall { stack_bytes: 0 }, 0)?;
             Ok(())
         }),
@@ -588,21 +463,13 @@ pub fn register_bringup_shims(dispatch: &mut DispatchTable, entrypoints: &Lifted
         0x00359040,
         "d3d8::LazySetVertexStreams",
         Arc::new(|ctx, mem, _| {
-            let flags = mem.read_u32(0x0035FB50).unwrap_or(0);
-            let _ = mem.write_u32(0x0035FB50, flags & 0xFFFF_FFAF);
-            let p_dev = b3_runtime::read_stack_arg(ctx, mem, 0).unwrap_or(0);
-            let base_vtx = b3_runtime::read_stack_arg(ctx, mem, 1).unwrap_or(0);
+            let flags = mem.read_u32(0x0035_FB50)?;
+            mem.write_u32(0x0035_FB50, flags & 0xFFFF_FFAF)?;
+            let p_dev = b3_runtime::read_stack_arg(ctx, mem, 0)?;
+            let base_vtx = b3_runtime::read_stack_arg(ctx, mem, 1)?;
             if p_dev != 0 {
-                let _ = mem.write_u32(p_dev.wrapping_add(0x20), base_vtx);
-                static LOGGED: std::sync::atomic::AtomicBool =
-                    std::sync::atomic::AtomicBool::new(false);
-                let m_push = mem.read_u32(p_dev).unwrap_or(0);
-                if m_push == 0 && !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                    let g_dev = mem.read_u32(0x0035FB48).unwrap_or(0);
-                    eprintln!(
-                        "TRACE WARN: LazySetVertexStreams saw m_pPush=0 (p_dev={p_dev:#010X}, g_pDev={g_dev:#010X})"
-                    );
-                }
+                mem.write_u32(p_dev.wrapping_add(0x20), base_vtx)?;
+                restore_push_cursor(mem, p_dev)?;
             }
             b3_runtime::return_with_abi(ctx, mem, b3_runtime::Abi::Stdcall { stack_bytes: 8 }, 0)?;
             Ok(())
@@ -636,8 +503,6 @@ pub fn register_bringup_shims(dispatch: &mut DispatchTable, entrypoints: &Lifted
         0x00351A30,
         "d3d8::D3DDevice_KickOff",
         Arc::new(|ctx, mem, _| {
-            let caller = b3_runtime::read_ret_addr(ctx, mem)?;
-            eprintln!("TRACE D3DDevice_KickOff() caller={caller:#010X}");
             b3_runtime::return_with_abi(ctx, mem, b3_runtime::Abi::Stdcall { stack_bytes: 0 }, 0)?;
             Ok(())
         }),
@@ -646,8 +511,6 @@ pub fn register_bringup_shims(dispatch: &mut DispatchTable, entrypoints: &Lifted
         0x00351BD0,
         "d3d8::D3DDevice_BlockUntilIdle",
         Arc::new(|ctx, mem, _| {
-            let caller = b3_runtime::read_ret_addr(ctx, mem)?;
-            eprintln!("TRACE D3DDevice_BlockUntilIdle() caller={caller:#010X}");
             b3_runtime::return_with_abi(ctx, mem, b3_runtime::Abi::Stdcall { stack_bytes: 0 }, 0)?;
             Ok(())
         }),
@@ -656,127 +519,15 @@ pub fn register_bringup_shims(dispatch: &mut DispatchTable, entrypoints: &Lifted
         dispatch.bind_va_to_symbol(0x0034F6D0, "D3DDevice_SetVertexShader"),
         "D3DDevice_SetVertexShader shim not registered"
     );
-    // D3DDevice_SetVertexShaderConstant1 (0x0034F840): ecx=reg, edx=pData (16 bytes, stdcall(0)).
-    dispatch.register_native_va(
-        0x0034F840,
-        "d3d8::D3DDevice_SetVertexShaderConstant1",
-        Arc::new(|ctx, mem, _| {
-            let reg = ctx.ecx;
-            let p_data = ctx.edx;
-            static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<u32>>> =
-                std::sync::OnceLock::new();
-            let set = SEEN.get_or_init(Default::default);
-            if let Ok(mut s) = set.lock()
-                && s.insert(reg)
-            {
-                let f0 = f32::from_bits(mem.read_u32(p_data).unwrap_or(0));
-                let f1 = f32::from_bits(mem.read_u32(p_data + 4).unwrap_or(0));
-                let f2 = f32::from_bits(mem.read_u32(p_data + 8).unwrap_or(0));
-                let f3 = f32::from_bits(mem.read_u32(p_data + 12).unwrap_or(0));
-                eprintln!(
-                    "TRACE SetVSC_1 reg={reg}({reg:#x}) p={p_data:#010X} [{f0:.3}, {f1:.3}, {f2:.3}, {f3:.3}]"
-                );
-            }
-            if reg < 192 && p_data != 0 {
-                let mut buf = [0u8; 16];
-                if mem.read_bytes(p_data, &mut buf).is_ok() {
-                    let _ = mem.write_bytes(0x0035FDF8u32.wrapping_add(reg << 4), &buf);
-                }
-            }
-            b3_runtime::return_with_abi(ctx, mem, b3_runtime::Abi::Stdcall { stack_bytes: 0 }, 0)?;
-            Ok(())
-        }),
-    );
-    // D3DDevice_SetVertexShaderConstant4 (0x0034F8F0): ecx=reg, edx=pData (64 bytes, stdcall(0)).
-    dispatch.register_native_va(
-        0x0034F8F0,
-        "d3d8::D3DDevice_SetVertexShaderConstant4",
-        Arc::new(|ctx, mem, _| {
-            let reg = ctx.ecx;
-            let p_data = ctx.edx;
-            static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<u32>>> =
-                std::sync::OnceLock::new();
-            let set = SEEN.get_or_init(Default::default);
-            if let Ok(mut s) = set.lock()
-                && s.insert(reg)
-            {
-                let f0 = f32::from_bits(mem.read_u32(p_data).unwrap_or(0));
-                let f1 = f32::from_bits(mem.read_u32(p_data + 4).unwrap_or(0));
-                let f2 = f32::from_bits(mem.read_u32(p_data + 8).unwrap_or(0));
-                let f3 = f32::from_bits(mem.read_u32(p_data + 12).unwrap_or(0));
-                eprintln!(
-                    "TRACE SetVSC_4 reg={reg}({reg:#x}) p={p_data:#010X} [{f0:.3}, {f1:.3}, {f2:.3}, {f3:.3}]"
-                );
-                if reg == 96 {
-                    for row in 1..4u32 {
-                        let base = p_data + row * 16;
-                        let r0 = f32::from_bits(mem.read_u32(base).unwrap_or(0));
-                        let r1 = f32::from_bits(mem.read_u32(base + 4).unwrap_or(0));
-                        let r2 = f32::from_bits(mem.read_u32(base + 8).unwrap_or(0));
-                        let r3 = f32::from_bits(mem.read_u32(base + 12).unwrap_or(0));
-                        eprintln!("  row{row}: [{r0:.4}, {r1:.4}, {r2:.4}, {r3:.4}]");
-                    }
-                }
-            }
-            if reg < 192 && p_data != 0 {
-                let max_bytes = ((192 - reg) as usize) * 16;
-                let nbytes = 64usize.min(max_bytes);
-                let mut buf = vec![0u8; nbytes];
-                if mem.read_bytes(p_data, &mut buf).is_ok() {
-                    let _ = mem.write_bytes(0x0035FDF8u32.wrapping_add(reg << 4), &buf);
-                }
-            }
-            b3_runtime::return_with_abi(ctx, mem, b3_runtime::Abi::Stdcall { stack_bytes: 0 }, 0)?;
-            Ok(())
-        }),
-    );
-    // D3DDevice_SetVertexShaderConstant1Fast (0x0034F8A0): fastcall ecx=reg, edx=pData.
-    // Retail XDK 5849 writes only to the pushbuffer; mirror into 0x0035FDF8 so HLE 3D draws
-    // see the live WVP/world/light constants.
-    dispatch.register_native_va(
-        0x0034F8A0,
-        "d3d8::D3DDevice_SetVertexShaderConstant1Fast",
-        Arc::new(|ctx, mem, _| {
-            let reg = ctx.ecx;
-            let p_data = ctx.edx;
-            static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<u32>>> =
-                std::sync::OnceLock::new();
-            let set = SEEN.get_or_init(Default::default);
-            if let Ok(mut s) = set.lock()
-                && s.insert(reg)
-            {
-                let f0 = f32::from_bits(mem.read_u32(p_data).unwrap_or(0));
-                let f1 = f32::from_bits(mem.read_u32(p_data + 4).unwrap_or(0));
-                let f2 = f32::from_bits(mem.read_u32(p_data + 8).unwrap_or(0));
-                let f3 = f32::from_bits(mem.read_u32(p_data + 12).unwrap_or(0));
-                eprintln!(
-                    "TRACE SetVSC_1F reg={reg}({reg:#x}) p={p_data:#010X} [{f0:.3}, {f1:.3}, {f2:.3}, {f3:.3}]"
-                );
-            }
-            if reg < 192 && p_data != 0 {
-                let mut buf = [0u8; 16];
-                if mem.read_bytes(p_data, &mut buf).is_ok() {
-                    let _ = mem.write_bytes(0x0035FDF8u32.wrapping_add(reg << 4), &buf);
-                }
-            }
-            b3_runtime::return_with_abi(ctx, mem, b3_runtime::Abi::Stdcall { stack_bytes: 0 }, 0)?;
-            Ok(())
-        }),
-    );
     assert!(
         dispatch.bind_va_to_symbol(0x0034E790, "D3DDevice_SetPixelShader"),
         "D3DDevice_SetPixelShader shim not registered"
     );
-    // D3DDevice_SetPixelShaderConstant (0x0034E9A0): retail XDK 5849 internal helper
-    // taking ecx=StartRegister, eax=ConstantCount, [esp+4]=pConstantData (stdcall(4)).
-    // Avoids dereferencing pDev->m_pPixelShader (+0x784) which is null under HLE SetPixelShader.
-    dispatch.register_native_va(
-        0x0034E9A0,
-        "d3d8::D3DDevice_SetPixelShaderConstant_xdk",
-        Arc::new(|ctx, mem, _| {
-            b3_runtime::return_with_abi(ctx, mem, b3_runtime::Abi::Stdcall { stack_bytes: 4 }, 0)?;
-            Ok(())
-        }),
+    // The retail helper passes the first constant in ECX, count in EAX
+    // and the float4 data pointer on the stack.
+    assert!(
+        dispatch.bind_va_to_symbol(0x0034_E9A0, "D3DDevice_SetPixelShaderConstant_xdk"),
+        "D3DDevice_SetPixelShaderConstant_xdk shim not registered"
     );
     assert!(
         dispatch.bind_va_to_symbol(0x0034CBF0, "D3DDevice_SetRenderTarget"),
@@ -804,6 +555,11 @@ pub fn register_bringup_shims(dispatch: &mut DispatchTable, entrypoints: &Lifted
             let _ = mem.write_u32(0x0035FB50, flags | 0x70);
             table.call(ctx, mem, 0x7F10_0030)
         }),
+    );
+    // RwD3D8DrawPrimitive at 0x001D7D30 also reaches the non-indexed path.
+    assert!(
+        dispatch.bind_va_to_symbol(0x0034_FF30, "D3DDevice_DrawVertices"),
+        "D3DDevice_DrawVertices shim not registered"
     );
     assert!(
         dispatch.bind_va_to_symbol(0x00350000, "D3DDevice_DrawIndexedVertices"),
@@ -860,13 +616,13 @@ pub fn register_bringup_shims(dispatch: &mut DispatchTable, entrypoints: &Lifted
     );
     dispatch.register_native_va(
         0x00355390,
-        "d3d8::SetRenderState_trace",
+        "d3d8::SetRenderState",
         Arc::new(|ctx, mem, table| {
             let st = b3_runtime::read_stack_arg(ctx, mem, 0)?;
             let val = b3_runtime::read_stack_arg(ctx, mem, 1)?;
-            let caller = b3_runtime::read_ret_addr(ctx, mem)?;
-            if st == 0x39 {
-                eprintln!("TRACE SetRenderState(state={st:#x}, val={val:#x}) caller={caller:#010X}");
+            // XDK stores simple and deferred states in the same guest array.
+            if st < 0x88 {
+                mem.write_u32(0x0035_FB58 + st * 4, val)?;
             }
             table.call(ctx, mem, 0x7F10_0004)
         }),
@@ -876,14 +632,6 @@ pub fn register_bringup_shims(dispatch: &mut DispatchTable, entrypoints: &Lifted
         dispatch.bind_va_to_symbol(0x7F10_0000, "Direct3D_CreateDevice"),
         "Direct3D_CreateDevice shim not registered"
     );
-    dispatch.register_native_va(
-        0x7F10_000C,
-        "rw::stdFunc::RasterCreate_ok",
-        Arc::new(|ctx, mem, _| {
-            b3_runtime::return_with_abi(ctx, mem, b3_runtime::Abi::Cdecl, 1)?;
-            Ok(())
-        }),
-    );
     let show_count = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let show_count_cb = Arc::clone(&show_count);
     dispatch.register_native_va(
@@ -892,16 +640,13 @@ pub fn register_bringup_shims(dispatch: &mut DispatchTable, entrypoints: &Lifted
         Arc::new(move |ctx, mem, table| {
             let n = show_count_cb.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             b3_xbox_xpp::set_virtual_frame(n);
-            if n <= 10 || n % 60 == 0 {
-                eprintln!("TRACE rw::RasterShowRaster(frame={n})");
-            }
-            let _ = table.call_guest(
+            table.call_guest(
                 ctx,
                 mem,
                 b3_runtime::Abi::Stdcall { stack_bytes: 4 },
                 0x7F10_0008,
                 &[0],
-            );
+            )?;
             let limit = EXIT_AFTER_FRAME.load(std::sync::atomic::Ordering::Relaxed);
             if limit > 0 && n >= limit {
                 eprintln!("EXIT_AFTER_FRAME f={n}");
@@ -918,41 +663,13 @@ pub fn register_bringup_shims(dispatch: &mut DispatchTable, entrypoints: &Lifted
             let pp_device = b3_runtime::read_stack_arg(ctx, mem, 5)?;
             let res = table.call(ctx, mem, 0x7F10_0000);
             if res.is_ok() && pp_device != 0 {
-                let p_dev = mem.read_u32(pp_device).unwrap_or(0);
-                eprintln!(
-                    "TRACE Direct3D_CreateDevice -> p_dev={p_dev:#010X} pp_device={pp_device:#010X}"
-                );
+                let p_dev = mem.read_u32(pp_device)?;
                 if p_dev != 0 {
-                    let _ = mem.write_u32(0x0035FB48, p_dev);
-                }
-                if mem.read_u32(0x007592F8).unwrap_or(0) == 0 {
-                    let _ = mem.write_u32(0x007592F8, 0x7F10_000C);
-                }
-                if mem.read_u32(0x007592EC).unwrap_or(0) == 0 {
-                    let _ = mem.write_u32(0x007592EC, 0x7F10_000C);
-                }
-                if mem.read_u32(0x00759310).unwrap_or(0) == 0 {
-                    let _ = mem.write_u32(0x00759310, 0x7F10_000C);
-                }
-                if mem.read_u32(0x00759338).unwrap_or(0) == 0 {
-                    let _ = mem.write_u32(0x00759338, 0x7F10_001C);
+                    mem.write_u32(0x0035_FB48, p_dev)?;
+                    install_camera_standards(mem)?;
                 }
             }
             res
-        }),
-    );
-    dispatch.register_native_va(
-        0x0034C8A0,
-        "d3d8::D3DResource_Release_trace",
-        Arc::new(|ctx, mem, _| {
-            let p_res = b3_runtime::read_stack_arg(ctx, mem, 0)?;
-            let caller = b3_runtime::read_ret_addr(ctx, mem)?;
-            static REL_CNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            if REL_CNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 5 {
-                eprintln!("TRACE D3DResource_Release(p_res={p_res:#010X}) caller={caller:#010X}");
-            }
-            b3_runtime::return_with_abi(ctx, mem, b3_runtime::Abi::Stdcall { stack_bytes: 4 }, 1)?;
-            Ok(())
         }),
     );
     // Batch-bind verified stdcall signatures for retail Xbox DSound wrappers (shard 1d).
@@ -1007,6 +724,14 @@ pub fn register_bringup_shims(dispatch: &mut DispatchTable, entrypoints: &Lifted
             va,
             format!("dsound::sub_{va:08x}"),
             Arc::new(move |ctx, mem, _| {
+                if matches!(va,0x002F5658|0x002F6054|0x002F6070|0x002F56F4) {
+                    let b=b3_runtime::read_stack_arg(ctx,mem,0)?;
+                    let a=b3_runtime::read_stack_arg(ctx,mem,1)?;
+                    let n=mem.read_u32(a).unwrap_or(999);
+                    let p=mem.read_u32(a.wrapping_add(4)).unwrap_or(0);
+                    let v:Vec<_>=(0..n.min(12)).map(|i|(mem.read_u32(p.wrapping_add(i*8)).unwrap_or(999),mem.read_u32(p.wrapping_add(i*8+4)).unwrap_or(0) as i32)).collect();
+                    eprintln!("AB {va:X} {b:x} {a:x} {n} {v:?}");
+                }
                 if let Ok(mut s) = seen_cb.lock()
                     && s.insert(va)
                 {
@@ -1630,4 +1355,109 @@ pub fn register_bringup_shims(dispatch: &mut DispatchTable, entrypoints: &Lifted
             Err(ExecTrap::Halted { exit_code: a0 as i32 })
         }),
     );
+}
+
+#[cfg(test)]
+mod camera_tests {
+    use super::*;
+    use b3_runtime::PagePerm;
+
+    #[test]
+    fn camera_bootstrap_binds_lifted_standards_without_overwriting_plugins() {
+        let mem = GuestMemory::new();
+        mem.set_permissions(0x0075_9000, 4096, PagePerm::READ | PagePerm::WRITE);
+        install_camera_standards(&mem).unwrap();
+        for (address, callback) in [
+            (0x0075_92EC, 0x001D_D910),
+            (0x0075_92F8, 0x001D_CB70),
+            (0x0075_9310, 0x001D_DAE0),
+            (0x0075_9318, 0x001D_CF50),
+            (0x0075_9338, 0x7F10_001C),
+        ] {
+            assert_eq!(mem.read_u32(address).unwrap(), callback);
+            mem.write_u32(address, 0x0012_3456).unwrap();
+        }
+        install_camera_standards(&mem).unwrap();
+        assert_eq!(mem.read_u32(0x0075_92EC).unwrap(), 0x0012_3456);
+        assert_eq!(mem.read_u32(0x0075_9338).unwrap(), 0x0012_3456);
+        assert_eq!(mem.read_u32(0x0075_92F0).unwrap(), 0);
+    }
+
+    #[test]
+    fn retail_camera_setters_mirror_guest_device_fields_and_forward_the_calls() {
+        use b3_runtime::{Abi, return_with_abi};
+        let mem = GuestMemory::new();
+        let dev = 0x7000_0000;
+        let src = 0x0010_0000;
+        let mut cpu = CpuContext::new(0, 0x0020_8000);
+        for page in [0x0035_B000, 0x0035_F000, dev, src, 0x0020_7000] {
+            mem.set_permissions(page, 4096, PagePerm::READ | PagePerm::WRITE);
+        }
+        mem.write_u32(0x0035_FB48, dev).unwrap();
+        mem.write_u32(0x0035_FB50, 0x8000_0000).unwrap();
+        let mut table = DispatchTable::new();
+        for (name, stack_bytes) in [("D3DDevice_SetTransform", 8), ("D3DDevice_SetViewport", 4)] {
+            table.register_native_symbol(
+                name,
+                Arc::new(move |ctx, mem, _| {
+                    return_with_abi(ctx, mem, Abi::Stdcall { stack_bytes }, 123)?;
+                    Ok(())
+                }),
+            );
+        }
+        register_camera_setters(&mut table);
+        let mut call = |va, bytes, args: &[u32]| {
+            let abi = Abi::Stdcall { stack_bytes: bytes };
+            assert_eq!(
+                table.call_guest(&mut cpu, &mem, abi, va, args).unwrap(),
+                123
+            );
+        };
+        for slot in [0, 1] {
+            mem.write_u32(0x0035_BEB4 + slot * 4, 1 << slot).unwrap();
+            mem.write_bytes(src, &[1 + slot as u8; 64]).unwrap();
+            call(0x0034_D410, 8, &[slot, src]);
+        }
+        mem.write_bytes(src, &[3; 24]).unwrap();
+        call(0x0034_D530, 4, &[src]);
+        for (offset, size, byte) in [(0x0C60, 64, 1), (0x0CA0, 64, 2), (0x0EE0, 24, 3)] {
+            let mut copied = vec![0; size];
+            mem.read_bytes(dev + offset, &mut copied).unwrap();
+            assert_eq!(copied, vec![byte; size]);
+        }
+        assert_eq!(mem.read_u32(dev + 0x0EF8).unwrap(), 0);
+        assert_eq!(mem.read_u32(0x0035_FB50).unwrap(), 0x8000_0103);
+    }
+
+    #[test]
+    fn lazy_state_restores_an_empty_cursor_without_rewinding_pending_commands() {
+        let mem = GuestMemory::new();
+        let dev = 0x7000_0000;
+        let base = 0x7000_3000;
+        mem.write_u32(dev + 0x24, base).unwrap();
+        mem.write_u32(dev + 0x04, base + 0x20_0000).unwrap();
+        restore_push_cursor(&mem, dev).unwrap();
+        assert_eq!(mem.read_u32(dev).unwrap(), base);
+        mem.write_u32(dev, base + 0xC4).unwrap();
+        restore_push_cursor(&mem, dev).unwrap();
+        assert_eq!(mem.read_u32(dev).unwrap(), base + 0xC4);
+    }
+
+    #[test]
+    fn fast_constants_copy_dwords_and_stop_at_the_end_of_the_bank() {
+        let mem = GuestMemory::new();
+        let src = 0x0010_0000;
+        let base = 0x0035_FDF8;
+        mem.set_permissions(src, 4096, PagePerm::READ | PagePerm::WRITE);
+        mem.set_permissions(0x0035_F000, 8192, PagePerm::READ | PagePerm::WRITE);
+        mem.write_bytes(src, &[0xAA; 64]).unwrap();
+        mirror_vertex_constants(&mem, 112, src, 16).unwrap();
+        assert_eq!(mem.read_u32(base + 112 * 16).unwrap(), 0xAAAA_AAAA);
+        assert_eq!(mem.read_u32(base + 116 * 16 - 4).unwrap(), 0xAAAA_AAAA);
+        assert_eq!(mem.read_u32(base + 116 * 16).unwrap(), 0);
+        mirror_vertex_constants(&mem, 191, src, 16).unwrap();
+        mirror_vertex_constants(&mem, 192, src, 4).unwrap();
+        assert_eq!(mem.read_u32(base + 192 * 16 - 4).unwrap(), 0xAAAA_AAAA);
+        assert_eq!(mem.read_u32(base + 192 * 16).unwrap(), 0);
+    }
 }

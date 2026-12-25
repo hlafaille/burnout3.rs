@@ -18,6 +18,7 @@ pub fn register(table: &mut DispatchTable, ctx: Arc<D3d8Context>) {
                 // (Stage, pTexture)
                 let stage = read_stack_arg(cpu, mem, 0)? as usize;
                 let tex_va = read_stack_arg(cpu, mem, 1)?;
+                crate::pushbuffer::flush_pending_guest_pushbuffer(mem, &c)?;
                 if stage < 4 {
                     let mut st = c.state.lock().unwrap();
                     st.bound_textures[stage] = tex_va;
@@ -149,6 +150,7 @@ pub fn register(table: &mut DispatchTable, ctx: Arc<D3d8Context>) {
                 // (Stage, pPalette)
                 let stage = read_stack_arg(cpu, mem, 0)? as usize;
                 let pal_va = read_stack_arg(cpu, mem, 1)?;
+                crate::pushbuffer::flush_pending_guest_pushbuffer(mem, &c)?;
                 if stage < 4 {
                     let mut st = c.state.lock().unwrap();
                     st.bound_palettes[stage] = pal_va;

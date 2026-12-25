@@ -79,6 +79,7 @@ pub fn d3dformat_to_xbox_tex_format(d3d_format: u32) -> Result<XboxTexFormat, Tx
         D3DFMT_A1R5G5B5 => Ok(XboxTexFormat::A1R5G5B5),
         D3DFMT_A4R4G4B4 => Ok(XboxTexFormat::A4R4G4B4),
         D3DFMT_P8 => Ok(XboxTexFormat::P8),
+        0x28 => Ok(XboxTexFormat::V8U8),
         D3DFMT_DXT1 | 0x3154_5844 => Ok(XboxTexFormat::Dxt1),
         D3DFMT_DXT3 | 0x3354_5844 => Ok(XboxTexFormat::Dxt3),
         D3DFMT_DXT5 | 0x3554_5844 => Ok(XboxTexFormat::Dxt5),
@@ -91,21 +92,7 @@ pub fn d3dformat_to_xbox_tex_format(d3d_format: u32) -> Result<XboxTexFormat, Tx
 
 /// Computes the byte size of the base mip level for the given dimensions and format.
 pub fn compute_base_mip_size(width: u32, height: u32, fmt: XboxTexFormat) -> usize {
-    let w = width as usize;
-    let h = height as usize;
-    match fmt {
-        XboxTexFormat::Dxt1 => ((w + 3) / 4) * ((h + 3) / 4) * 8,
-        XboxTexFormat::Dxt3 | XboxTexFormat::Dxt5 => ((w + 3) / 4) * ((h + 3) / 4) * 16,
-        XboxTexFormat::A8R8G8B8
-        | XboxTexFormat::X8R8G8B8
-        | XboxTexFormat::LinearA8R8G8B8 => w * h * 4,
-        XboxTexFormat::R5G6B5
-        | XboxTexFormat::A1R5G5B5
-        | XboxTexFormat::A4R4G4B4
-        | XboxTexFormat::LinearR5G6B5
-        | XboxTexFormat::Yuy2 => w * h * 2,
-        XboxTexFormat::P8 => w * h,
-    }
+    fmt.level_size(width, height)
 }
 
 /// Parsed Xbox RenderWare native texture (`rwID_TEXTURENATIVE`).

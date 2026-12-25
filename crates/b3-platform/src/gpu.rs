@@ -4,6 +4,13 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TextureId(pub u64);
 
+/// A single drawable layer of a 2D or cube texture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ColorTarget {
+    pub texture: TextureId,
+    pub layer: u32,
+}
+
 /// Opaque handle to a GPU buffer resource.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct BufferId(pub u64);
@@ -38,6 +45,10 @@ pub enum ShaderStage {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TextureFormat {
     Rgba8Unorm,
+    /// Sampleable color attachment in the same format as the presentation surface.
+    DisplayColor,
+    /// Six color layers in +X, -X, +Y, -Y, +Z, -Z order.
+    DisplayCube,
     Bc1RgbaUnorm,
     Bc2RgbaUnorm,
     Bc3RgbaUnorm,
@@ -97,6 +108,7 @@ pub enum VertexFormat {
     Float3,
     Float4,
     Unorm8x4,
+    Uint,
 }
 
 /// Description of a single vertex attribute within a vertex buffer.
@@ -139,6 +151,33 @@ pub struct PipelineDesc {
     pub dst_blend: BlendFactor,
 }
 
+/// Sampling is per texture stage and can change without rebuilding a pipeline.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum AddressMode {
+    #[default]
+    Repeat,
+    Mirror,
+    Clamp,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum MipFilter {
+    #[default]
+    Disabled,
+    Nearest,
+    Linear,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct SamplerDesc {
+    pub address: [AddressMode; 3],
+    pub linear_min: bool,
+    pub linear_mag: bool,
+    pub mip_filter: MipFilter,
+    pub max_anisotropy: u8,
+    pub lod_bias_bits: u32,
+}
+
 /// Parameters for a single draw command.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DrawCall {
@@ -146,6 +185,7 @@ pub struct DrawCall {
     pub vertex_buffer: BufferId,
     pub index_buffer: Option<BufferId>,
     pub textures: Vec<TextureId>,
+    pub samplers: Vec<SamplerDesc>,
     pub uniform_bytes: Vec<u8>,
     pub vertex_count: u32,
     pub index_count: u32,
@@ -164,6 +204,13 @@ pub trait GpuDevice: Send {
     fn destroy_buffer(&mut self, id: BufferId);
     fn create_shader_wgsl(&mut self, stage: ShaderStage, wgsl_source: &str) -> ShaderId;
     fn create_pipeline(&mut self, desc: PipelineDesc) -> PipelineId;
+    /// Select a sampleable color attachment, or the presentation surface for `None`.
+    fn set_render_target(&mut self, target: Option<ColorTarget>) {
+        assert!(
+            target.is_none(),
+            "backend only supports the presentation surface"
+        );
+    }
     fn clear_color(&mut self, rgba: [f32; 4]);
     fn clear_depth_stencil(&mut self, depth: f32, stencil: u8);
     fn set_viewport(

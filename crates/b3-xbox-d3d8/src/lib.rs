@@ -2,6 +2,7 @@
 
 pub mod device;
 pub mod draw;
+mod material;
 pub mod pushbuffer;
 pub mod resources;
 pub mod shaders;
@@ -52,6 +53,7 @@ pub struct D3d8HleState {
     pub resources: HashMap<u32, D3dResourceInfo>,
     pub frame_count: u64,
     pub back_buffer_va: u32,
+    pub render_target_va: u32,
     pub depth_stencil_va: u32,
     pub viewport: [f32; 6],
     pub transforms: [[f32; 16]; 4],
@@ -62,6 +64,9 @@ pub struct D3d8HleState {
     pub pixel_shaders: HashMap<u32, String>,
     pub vs_constants: [[f32; 4]; 192],
     pub ps_constants: [[f32; 4]; 16],
+    pub(crate) ps_constants_written: u16,
+    pub(crate) materials: material::MaterialCache,
+    pub(crate) texture_bytes: Vec<u8>,
     pub(crate) next_alloc_va: u32,
     pub(crate) scissor: [i32; 4],
 }
@@ -97,6 +102,7 @@ impl D3d8HleState {
             resources: HashMap::new(),
             frame_count: 0,
             back_buffer_va: 0,
+            render_target_va: 0,
             depth_stencil_va: 0,
             viewport: [0.0, 0.0, 640.0, 480.0, 0.0, 1.0],
             transforms,
@@ -107,6 +113,9 @@ impl D3d8HleState {
             pixel_shaders: HashMap::new(),
             vs_constants: [[0.0; 4]; 192],
             ps_constants: [[0.0; 4]; 16],
+            ps_constants_written: 0,
+            materials: Default::default(),
+            texture_bytes: Vec::new(),
             next_alloc_va: D3D8_GUEST_HEAP_BASE,
             scissor: [0, 0, 640, 480],
         }
@@ -156,8 +165,8 @@ mod tests {
     use std::collections::HashMap;
 
     use b3_platform::gpu::{
-        BufferId, DrawCall, PipelineDesc, PipelineId, ShaderFormatCap, ShaderId, ShaderStage,
-        TextureDesc, TextureId,
+        BufferId, ColorTarget, DrawCall, PipelineDesc, PipelineId, ShaderFormatCap, ShaderId,
+        ShaderStage, TextureDesc, TextureId,
     };
     use b3_runtime::{Abi, CpuContext, GuestMemory, PagePerm};
 
@@ -165,6 +174,8 @@ mod tests {
     struct MockGpu {
         next_id: u64,
         invalidated_textures: Vec<TextureId>,
+        targets: Vec<Option<ColorTarget>>,
+        draws: Vec<DrawCall>,
         clears: Vec<[f32; 4]>,
         depth_clears: Vec<(f32, u8)>,
         viewports: Vec<[f32; 6]>,
@@ -205,6 +216,9 @@ mod tests {
         fn create_pipeline(&mut self, _desc: PipelineDesc) -> PipelineId {
             PipelineId(self.alloc_id())
         }
+        fn set_render_target(&mut self, target: Option<ColorTarget>) {
+            self.targets.push(target);
+        }
         fn clear_color(&mut self, rgba: [f32; 4]) {
             self.clears.push(rgba);
         }
@@ -226,7 +240,9 @@ mod tests {
         fn set_scissor(&mut self, x: i32, y: i32, width: u32, height: u32) {
             self.scissors.push((x, y, width, height));
         }
-        fn draw(&mut self, _call: &DrawCall) {}
+        fn draw(&mut self, call: &DrawCall) {
+            self.draws.push(call.clone());
+        }
         fn present(&mut self) {
             self.presents += 1;
         }
@@ -243,6 +259,179 @@ mod tests {
         table
             .call_guest(ctx, mem, Abi::Stdcall { stack_bytes }, va, args)
             .expect("shim call succeeded")
+    }
+
+    #[test]
+    fn xdk_pixel_constants_use_register_arguments_and_per_stage_mapping() {
+        let ctx = Arc::new(D3d8Context::new(
+            Arc::new(Mutex::new(MockGpu::default())),
+            640,
+            480,
+        ));
+        let mut table = DispatchTable::new();
+        register_all(&mut table, ctx.clone());
+        let write = table.alloc_synthetic_thunk("D3DDevice_SetPixelShaderConstant_xdk");
+        let mem = GuestMemory::new();
+        let def = 0x0020_0000;
+        let data = def + 0x100;
+        mem.set_permissions(def, 0x10000, PagePerm::READ | PagePerm::WRITE);
+        let mut cpu = CpuContext::new(0, 0x0020_8000);
+        let initial_sp = cpu.esp;
+        let values = [1., 0.9, 0.8, 0.1, 1., 1., 0.65, 0.25];
+        for (i, v) in values.into_iter().enumerate() {
+            mem.write_f32(data + i as u32 * 4, v).unwrap();
+        }
+        cpu.ecx = 14;
+        cpu.eax = 2;
+        call_thunk(&table, &mut cpu, &mem, write, 4, &[data]);
+        assert_eq!(cpu.esp, initial_sp);
+        // ps c14 in C0 of stage 0, c15 in C0 of stage 1 and in final C1.
+        mem.write_u32(def + 0xe4, 0xfe).unwrap();
+        mem.write_u32(def + 0xec, 0xfe).unwrap();
+        mem.write_u32(def + 0x48, 0xFF80_0040).unwrap();
+        let state = ctx.state.lock().unwrap();
+        assert_eq!(state.ps_constants_written, 0xc000);
+        let pixel = crate::shaders::PixelProgram::read(&mem, def).unwrap();
+        let constants = pixel.constants(&state);
+        assert_eq!(constants[0], [1., 0.9, 0.8, 0.1]);
+        assert_eq!(constants[2], [1., 1., 0.65, 0.25]);
+        assert_eq!(constants[1], [128. / 255., 0., 64. / 255., 1.]);
+        assert_eq!(constants[16], constants[0]);
+        assert_eq!(constants[17], constants[2]);
+        drop(state);
+        // A following shader can have a literal with the same mapping
+        // nibble as c15. A previous draw must not override that literal.
+        let set = table.alloc_synthetic_thunk("D3DDevice_SetPixelShader");
+        mem.write_u32(def + 0xb0, 0x8080_8080).unwrap();
+        let ps = def + 0x200;
+        mem.write_u32(ps + 8, def).unwrap();
+        call_thunk(&table, &mut cpu, &mem, set, 4, &[ps]);
+        let pixel = crate::shaders::PixelProgram::read(&mem, def).unwrap();
+        assert_eq!(
+            pixel.constants(&ctx.state.lock().unwrap())[17],
+            [128. / 255.; 4]
+        );
+    }
+
+    #[test]
+    fn rendered_sky_can_be_sampled_without_cpu_readable_pixels() {
+        let gpu = Arc::new(Mutex::new(MockGpu::default()));
+        let ctx = Arc::new(D3d8Context::new(gpu.clone(), 640, 480));
+        let mut table = DispatchTable::new();
+        register_all(&mut table, ctx.clone());
+        let set = table.alloc_synthetic_thunk("D3DDevice_SetRenderTarget");
+        let draw = table.alloc_synthetic_thunk("D3DDevice_DrawVerticesUP");
+        let mem = GuestMemory::new();
+        let mut cpu = CpuContext::new(0, 0x0020_8000);
+        mem.set_permissions(0x0020_0000, 0x10000, PagePerm::READ | PagePerm::WRITE);
+        let (surface, texture, back) = (0x0020_0100, 0x0020_0200, 0x0020_0300);
+        let pixels = 0x030C_5000;
+        mem.set_permissions(pixels, 64 * 32 * 4, PagePerm::NONE);
+        for (addr, common) in [(surface, 0x0005_0001), (texture, 0x0004_0001)] {
+            mem.write_u32(addr, common).unwrap();
+            mem.write_u32(addr + 4, pixels).unwrap();
+            mem.write_u32(addr + 12, 0x0561_062D).unwrap();
+        }
+        call_thunk(&table, &mut cpu, &mem, set, 8, &[surface, 0]);
+        call_thunk(&table, &mut cpu, &mem, set, 8, &[back, 0]);
+        ctx.state.lock().unwrap().bound_textures[0] = texture;
+        for stride in [20, 24] {
+            call_thunk(
+                &table,
+                &mut cpu,
+                &mem,
+                draw,
+                16,
+                &[5, 3, 0x0020_1000, stride],
+            );
+        }
+        let gpu = gpu.lock().unwrap();
+        let sky = gpu.targets[0].unwrap().texture;
+        assert_eq!(gpu.draws.len(), 2);
+        for call in &gpu.draws {
+            assert_eq!(call.textures, [sky]);
+        }
+    }
+
+    #[test]
+    fn switching_cube_faces_and_restoring_the_scene_preserves_the_back_buffer() {
+        let gpu = Arc::new(Mutex::new(MockGpu::default()));
+        let ctx = Arc::new(D3d8Context::new(gpu.clone(), 640, 480));
+        let mut table = DispatchTable::new();
+        register_all(&mut table, ctx.clone());
+        let create = table.alloc_synthetic_thunk("Direct3D_CreateDevice");
+        let set = table.alloc_synthetic_thunk("D3DDevice_SetRenderTarget");
+        let get = table.alloc_synthetic_thunk("D3DDevice_GetBackBuffer");
+        let clear = table.alloc_synthetic_thunk("D3DDevice_Clear");
+        let mem = GuestMemory::new();
+        let mut cpu = CpuContext::new(0, 0x0020_8000);
+        mem.set_permissions(0x0020_0000, 0x10000, PagePerm::READ | PagePerm::WRITE);
+        let out = 0x0020_0100;
+        call_thunk(&table, &mut cpu, &mem, create, 24, &[0, 1, 0, 0, 0, out]);
+        let dev = mem.read_u32(out).unwrap();
+        let bb = mem.read_u32(dev + 0x1A04).unwrap();
+        let ds = mem.read_u32(dev + 0x1A08).unwrap();
+        let first = 0x0020_0200;
+        let second = first + 0x30;
+        let scene = second + 0x30;
+        let cube = scene + 0x30;
+        mem.write_u32(cube, 0x0104_0001).unwrap();
+        mem.write_u32(cube + 4, 0x030C_5000).unwrap();
+        mem.write_u32(cube + 12, 0x0771_062D).unwrap();
+        for surface in [first, second] {
+            mem.write_u32(surface + 20, cube).unwrap();
+        }
+        for (rt, data) in [
+            (first, 0x030C_5000),
+            (second, 0x030D_5000),
+            (scene, 0x02F3_0000),
+        ] {
+            mem.write_u32(rt, 0x0005_0001).unwrap();
+            mem.write_u32(rt + 4, data).unwrap();
+            mem.write_u32(rt + 12, 0x0771_062D).unwrap();
+        }
+        mem.write_u32(scene + 12, 0x0001_1229).unwrap();
+        mem.write_u32(scene + 16, 0x271D_F27F).unwrap();
+        for rt in [first, second, first] {
+            call_thunk(&table, &mut cpu, &mem, set, 8, &[rt, ds]);
+            assert_eq!(mem.read_u32(dev + 0x1A04).unwrap(), rt);
+            assert_eq!(mem.read_u32(dev + 0x1A08).unwrap(), ds);
+            assert_eq!(ctx.state.lock().unwrap().render_target_va, rt);
+        }
+        call_thunk(&table, &mut cpu, &mem, set, 8, &[0, 0]);
+        assert_eq!(mem.read_u32(dev + 0x1A04).unwrap(), first);
+        assert_eq!(mem.read_u32(dev + 0x1A08).unwrap(), 0);
+        assert_eq!(ctx.state.lock().unwrap().depth_stencil_va, 0);
+        call_thunk(&table, &mut cpu, &mem, get, 12, &[0, 0, out]);
+        assert_eq!(mem.read_u32(out).unwrap(), bb);
+        call_thunk(&table, &mut cpu, &mem, set, 8, &[scene, ds]);
+        assert_eq!(mem.read_u32(dev + 0x1A04).unwrap(), scene);
+        assert_eq!(mem.read_u32(dev + 0x1A14).unwrap(), bb);
+        call_thunk(
+            &table,
+            &mut cpu,
+            &mem,
+            clear,
+            24,
+            &[0, 0, 3, 0, 1.0f32.to_bits(), 0],
+        );
+        call_thunk(&table, &mut cpu, &mem, set, 8, &[bb, ds]);
+        let gpu = gpu.lock().unwrap();
+        assert!(gpu.clears.is_empty());
+        assert_eq!(gpu.depth_clears, [(1.0, 0)]);
+        assert_eq!(gpu.targets.len(), 5);
+        assert_ne!(gpu.targets[0], gpu.targets[1]);
+        assert_eq!(gpu.targets[0], gpu.targets[2]);
+        let scene = gpu.textures[&gpu.targets[3].unwrap().texture];
+        assert_eq!((scene.width, scene.height), (640, 480));
+        assert_eq!(gpu.targets[4], None);
+        let first = gpu.targets[0].unwrap();
+        let second = gpu.targets[1].unwrap();
+        assert_eq!(first.texture, second.texture);
+        assert_eq!((first.layer, second.layer), (0, 1));
+        let face = gpu.textures[&first.texture];
+        assert_eq!(face.format, b3_platform::TextureFormat::DisplayCube);
+        assert_eq!((face.width, face.height), (128, 128));
     }
 
     #[test]
@@ -276,6 +465,7 @@ mod tests {
         let va_release = table.alloc_synthetic_thunk("D3DResource_Release");
 
         let va_set_tex = table.alloc_synthetic_thunk("D3DDevice_SetTexture");
+        let va_set_palette = table.alloc_synthetic_thunk("D3DDevice_SetPalette");
         let va_set_stream = table.alloc_synthetic_thunk("D3DDevice_SetStreamSource");
         let va_set_idx = table.alloc_synthetic_thunk("D3DDevice_SetIndices");
         let va_set_rs = table.alloc_synthetic_thunk("D3DDevice_SetRenderState_Simple");
@@ -327,6 +517,21 @@ mod tests {
             assert_eq!(st.last_consumed_push_va, m_p_push);
             assert_ne!(st.back_buffer_va, 0);
             assert_ne!(st.depth_stencil_va, 0);
+        }
+
+        // A palette change must consume the previous packet before the
+        // next indexed texture can bind a different set of colors.
+        mem.write_u32(m_p_push, 0).unwrap();
+        mem.write_u32(p_device, m_p_push + 4).unwrap();
+        let palette = scratch + 0x800;
+        assert_eq!(
+            call_thunk(&table, &mut cpu, &mem, va_set_palette, 8, &[0, palette]),
+            0
+        );
+        {
+            let st = d3d_ctx.state.lock().unwrap();
+            assert_eq!(st.last_consumed_push_va, m_p_push + 4);
+            assert_eq!(st.bound_palettes[0], palette);
         }
 
         // GetBackBuffer & GetDepthStencilSurface & SetRenderTarget
@@ -542,7 +747,7 @@ mod tests {
                 &mem,
                 va_clear,
                 24,
-                &[0, 0, 0x7, 0xFF80_4020, z_bits, 3],
+                &[0, 0, 0xF3, 0xFF80_4020, z_bits, 3],
             ),
             0
         );

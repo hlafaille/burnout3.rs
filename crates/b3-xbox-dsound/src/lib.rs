@@ -208,6 +208,12 @@ impl DSoundHleState {
         let mut buf = Vec::with_capacity(frames * 2);
         self.mixer.mix_stereo_f32(frames, &mut buf);
         self.sample_clock = self.sample_clock.wrapping_add(frames as u64);
+        if self.sample_clock > 1000000 {
+            eprintln!("AC {} {} {}",self.sample_clock,buf.len(),buf.iter().filter(|v|v.abs()>=1.).count());
+            if self.sample_clock%24000 < frames as u64 {
+                for m in self.buffer_meta.values().filter(|m|self.mixer.voice_is_playing(m.voice_id)) { eprintln!("AV {} {} {} {} {} {} {} {} {} {} {} {}",self.sample_clock,m.voice_id,m.format_tag,m.channels,m.sample_rate,m.play_start,m.play_length,m.loop_start,m.loop_length,m.volume_mb,m.headroom_mb,m.looping); }
+            }
+        }
         let peak = buf.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
         if peak > 0.0001 {
             static LAST_LOG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -246,7 +252,20 @@ mod tests {
 
         let mut pcm = Vec::new();
         decode_xbox_adpcm_block(&[0u8; 72], 2, &mut pcm).unwrap();
-        assert_eq!(pcm.len(), 65 * 2);
+        assert_eq!(pcm.len(), 64 * 2);
+    }
+
+    #[test]
+    fn adpcm_blocks_keep_stereo_predictors_on_the_64_frame_boundary() {
+        let mut blocks = [0u8; 144];
+        blocks[67] = 0x70;
+        blocks[71] = 0xf0;
+        blocks[72..74].copy_from_slice(&1234i16.to_le_bytes());
+        blocks[76..78].copy_from_slice(&(-2345i16).to_le_bytes());
+        let pcm = decode_xbox_adpcm_stream(&blocks, 2).unwrap();
+        assert_eq!(pcm.len(), 256);
+        assert!(pcm[..128].iter().all(|&v| v == 0));
+        assert_eq!(&pcm[128..130], &[1234, -2345]);
     }
 
     #[test]

@@ -14,15 +14,11 @@ No x86 interpreter. No JIT. No Xbox BIOS. No proprietary SDK headers. No copyrig
 **Somehow already done:**
 - 18-crate Cargo workspace (Edition 2024) with zero OS-specific APIs (`cargo xtask check-portability` enforces it).
 - Full static analysis & 32-shard x86/x87/SSE-to-Rust lifting pipeline (`24,794` functions, `147` kernel imports, `67` RenderWare modules, `2,195` symbols).
-- Clean-room shims for the Xbox kernel, D3D8/NV097 pushbuffers, DirectSound, XPP input, Stage-1 XMV stubs, and Criterion RenderWare 3.6.
+- Clean-room shims for the Xbox kernel, D3D8/NV097 pushbuffers, DirectSound, XPP input, XMV playback, and Criterion RenderWare 3.6.
 - `b3-gpu-bridge` → WGSL → `naga` (runtime MSL on macOS / SPIR-V on Linux) → `SDL_GPU` swapchain submission.
-- Reaching `D3DDevice_Swap` frame 2, `DirectSoundCreate`, and `Sound/DSP/B3XboxFx.bin`.
+- Intro movies, title screen, profile loading, menus and **Single Event → Race**. The garage and chase cameras follow the game. The car paint and glass reflect the surrounding scene, including during takedowns and crashes.
 
-**Currently doing:**
-- Live trap-burndown toward the first visible splash screen, then 2D menus, then 3D Road Rage.
-- *XMV intro FMVs are currently skipped (Stage-1 stubs), so you get straight to the good part faster.*
-
-*(Translation: it compiles, it boots, it runs lifted code, it does **not** let you drift into oncoming traffic yet. Check back after a few more trap reports.)*
+The [garage and Race checks](docs/RE_NOTES.md#reproducing-the-garage-and-race) cover one scripted event on Metal. Other events, tracks and GPU backends still need testing.
 
 ---
 
@@ -32,10 +28,10 @@ No x86 interpreter. No JIT. No Xbox BIOS. No proprietary SDK headers. No copyrig
 Your own Burnout 3 ISO
   └── b3-xiso + b3-xbe       Mount D:/T:/Z: VFS and parse default.xbe
         └── b3-analyze       Discover CFG, jump tables, RW 3.6 & Xbox symbols
-              └── b3-recomp  Lift x86/x87/SSE → 32 native Rust shard crates
+              └── b3-recomp  Lift x86/x87/SSE → 32 numbered shards plus optimized loops
 
 At runtime (b3-lifted-runner):
-  Lifted Rust game code (b3-lifted-00..1f) + b3-runtime (4 GiB guest RAM arena)
+  Lifted Rust game code (b3-lifted-00..1f, -hot, -xmv) + b3-runtime (4 GiB guest RAM arena)
     ├── b3-xbox-kernel   → Host threads, VFS, memory, timers, IRQL, RTL
     ├── b3-xbox-d3d8     → Intercept D3D8 & NV097 pushbuffers
     ├── b3-rw-shim       → Criterion RenderWare 3.6 driver & PowerPipe nodes
@@ -73,6 +69,11 @@ On a fresh clone, `./run.sh` automatically runs `cargo xtask codegen` if `genera
 ```bash
 ./run.sh "Burnout 3 - Takedown.iso"
 ```
+
+**Upgrading an existing build?** Run `./run.sh --codegen` once to pick up the
+[Race optimizations](docs/RE_NOTES.md#race-frame-time). Afterward, launch
+with `./run.sh` as usual. To log frame times every 30 presentations, use
+`B3_PERF=1 ./run.sh`.
 
 Useful flags:
 - `--codegen` — force regenerating `generated/` from the ISO.
@@ -120,7 +121,7 @@ cargo xtask next-trap --headless
 
 ## Roadmap Dreams (After It's Playable)
 
-- Actually seeing the splash screen, menus, and 3D cars on Apple Silicon and Linux.
+- Check the garage and Race on a Vulkan device against the Metal captures.
 - A drop-in `mods/` overlay on `b3-xiso::VirtualFileSystem` (no ISO repacking required).
 - Code/behavior hooks via `DispatchTable`.
 - Replacing `XNET` / `XONLINE` stubs with real UDP LAN/P2P (and maybe custom lobbies) so we never have to ask permission from Xbox Live again.

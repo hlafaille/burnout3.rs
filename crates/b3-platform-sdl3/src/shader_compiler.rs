@@ -51,7 +51,7 @@ struct CacheKey {
 /// Pure-Rust `naga`-based WGSL compiler with FNV-1a content-hash caching.
 #[derive(Debug, Default)]
 pub struct NagaShaderCompiler {
-    cache: HashMap<CacheKey, CompiledShaderArtifact>,
+    cache: HashMap<CacheKey, (CompiledShaderArtifact, ShaderReflection)>,
 }
 
 impl NagaShaderCompiler {
@@ -75,6 +75,20 @@ impl NagaShaderCompiler {
         entry: &str,
         target: ShaderFormatCap,
     ) -> Result<CompiledShaderArtifact, ShaderCompileError> {
+        self.compile_with_reflection(wgsl, stage, entry, target)
+            .map(|(artifact, _)| artifact.clone())
+    }
+
+    /// SDL needs the resource counts at shader creation. Keep them next to
+    /// the artifact to parse and validate each new module only once.
+    pub(crate) fn compile_with_reflection(
+        &mut self,
+        wgsl: &str,
+        stage: ShaderStage,
+        entry: &str,
+        target: ShaderFormatCap,
+    ) -> Result<&(CompiledShaderArtifact, ShaderReflection), ShaderCompileError> {
+        use std::collections::hash_map::Entry;
         let key = CacheKey {
             wgsl_hash: fnv1a_64(wgsl.as_bytes()),
             stage,
@@ -82,17 +96,27 @@ impl NagaShaderCompiler {
             target,
         };
 
-        if let Some(cached) = self.cache.get(&key) {
-            return Ok(cached.clone());
-        }
+        let vacant = match self.cache.entry(key) {
+            Entry::Occupied(cached) => return Ok(cached.into_mut()),
+            Entry::Vacant(vacant) => vacant,
+        };
 
         let module = parse_wgsl(wgsl)?;
         let info = validate_module(&module)?;
         let naga_stage = to_naga_stage(stage);
+        let bindings = sdl_bindings(&module, stage)?;
 
         let artifact = match target {
             ShaderFormatCap::SpirV => {
-                let options = naga::back::spv::Options::default();
+                let mut options = naga::back::spv::Options {
+                    binding_map: bindings.spv,
+                    fake_missing_bindings: false,
+                    ..Default::default()
+                };
+                // SDL already handles the backend's viewport orientation.
+                options
+                    .flags
+                    .remove(naga::back::spv::WriterFlags::ADJUST_COORDINATE_SPACE);
                 let pipeline_options = naga::back::spv::PipelineOptions {
                     shader_stage: naga_stage,
                     entry_point: entry.to_owned(),
@@ -107,10 +131,14 @@ impl NagaShaderCompiler {
                 CompiledShaderArtifact::SpirV(words)
             }
             ShaderFormatCap::Msl => {
-                let options = naga::back::msl::Options {
+                let mut options = naga::back::msl::Options {
                     lang_version: (2, 1),
+                    fake_missing_bindings: false,
                     ..naga::back::msl::Options::default()
                 };
+                options
+                    .per_entry_point_map
+                    .insert(entry.to_owned(), bindings.msl);
                 let pipeline_options = naga::back::msl::PipelineOptions {
                     entry_point: Some((naga_stage, entry.to_owned())),
                     ..naga::back::msl::PipelineOptions::default()
@@ -119,15 +147,14 @@ impl NagaShaderCompiler {
                     naga::back::msl::write_string(&module, &info, &options, &pipeline_options)
                         .map_err(|err| ShaderCompileError(format!("MSL backend error: {err}")))?;
 
-                let resolved_entry = module
-                    .entry_points
-                    .iter()
-                    .enumerate()
-                    .find(|(_, ep)| ep.stage == naga_stage && ep.name == entry)
-                    .and_then(|(idx, _)| translation_info.entry_point_names.get(idx))
-                    .and_then(|res| res.as_ref().ok())
-                    .cloned()
-                    .unwrap_or_else(|| entry.to_owned());
+                // PipelineOptions selects a single entry even in a multi-stage module.
+                let resolved_entry = translation_info
+                    .entry_point_names
+                    .first()
+                    .ok_or_else(|| ShaderCompileError(format!("missing MSL entry point {entry}")))?
+                    .as_ref()
+                    .map_err(|err| ShaderCompileError(format!("MSL entry point {entry}: {err}")))?
+                    .clone();
 
                 CompiledShaderArtifact::Msl {
                     source,
@@ -136,8 +163,7 @@ impl NagaShaderCompiler {
             }
         };
 
-        self.cache.insert(key, artifact.clone());
-        Ok(artifact)
+        Ok(vacant.insert((artifact, Self::reflect_module(&module))))
     }
 
     /// Parses and validates `wgsl` and counts resource bindings across global variables.
@@ -146,8 +172,11 @@ impl NagaShaderCompiler {
     /// `num_samplers` to match SDL3 GPU shader metadata conventions.
     pub fn reflect_wgsl(wgsl: &str) -> Result<ShaderReflection, ShaderCompileError> {
         let module = parse_wgsl(wgsl)?;
-        let _info = validate_module(&module)?;
+        validate_module(&module)?;
+        Ok(Self::reflect_module(&module))
+    }
 
+    fn reflect_module(module: &naga::Module) -> ShaderReflection {
         let mut reflection = ShaderReflection::default();
 
         for (_, var) in module.global_variables.iter() {
@@ -179,8 +208,93 @@ impl NagaShaderCompiler {
             }
         }
 
-        Ok(reflection)
+        reflection
     }
+}
+
+/// SDL binds the Nth sampled texture and its sampler at the same slot.
+/// WGSL requires distinct bindings. MSL has independent argument tables
+/// while SPIR-V can alias both variables to a combined image sampler.
+#[derive(Default)]
+struct ShaderBindings {
+    msl: naga::back::msl::EntryPointResources,
+    spv: naga::back::spv::BindingMap,
+}
+
+fn sdl_bindings(
+    module: &naga::Module,
+    stage: ShaderStage,
+) -> Result<ShaderBindings, ShaderCompileError> {
+    use naga::back::msl::{BindSamplerTarget, BindTarget};
+    use naga::back::spv::BindingInfo;
+
+    let set = match stage {
+        ShaderStage::Vertex => 0,
+        ShaderStage::Fragment => 2,
+    };
+    let mut resources = ShaderBindings::default();
+    let mut vars: Vec<_> = module
+        .global_variables
+        .iter()
+        .filter_map(|(_, var)| var.binding.map(|binding| (binding, var)))
+        .collect();
+    // Within each class SDL follows binding order. Storage resources
+    // follow sampled textures in SPIR-V and uniform buffers in MSL.
+    vars.sort_by_key(|(binding, var)| {
+        let order = match (&var.space, &module.types[var.ty].inner) {
+            (AddressSpace::Storage { .. }, _) => 2,
+            (
+                _,
+                TypeInner::Image {
+                    class: ImageClass::Storage { .. },
+                    ..
+                },
+            ) => 1,
+            _ => 0,
+        };
+        (order, *binding)
+    });
+    let (mut tex, mut sampler, mut buffer) = (0u8, 0u8, 0u8);
+    let mut data_binding = 0;
+    for (binding, var) in vars {
+        let mut target = BindTarget::default();
+        let (slot, descriptor_set, index) = match module.types[var.ty].inner {
+            TypeInner::Image { .. } => {
+                target.texture = Some(tex);
+                let index = u32::from(tex);
+                data_binding = index + 1;
+                (&mut tex, set, index)
+            }
+            TypeInner::Sampler { .. } => {
+                target.sampler = Some(BindSamplerTarget::Resource(sampler));
+                let index = u32::from(sampler);
+                (&mut sampler, set, index)
+            }
+            _ => {
+                target.buffer = Some(buffer);
+                if var.space == AddressSpace::Uniform {
+                    let index = u32::from(buffer);
+                    (&mut buffer, set + 1, index)
+                } else {
+                    data_binding += 1;
+                    (&mut buffer, set, data_binding - 1)
+                }
+            }
+        };
+        *slot = slot
+            .checked_add(1)
+            .ok_or_else(|| ShaderCompileError("too many shader resources".into()))?;
+        resources.msl.resources.insert(binding, target);
+        resources.spv.insert(
+            binding,
+            BindingInfo {
+                descriptor_set,
+                binding: index,
+                ..Default::default()
+            },
+        );
+    }
+    Ok(resources)
 }
 
 fn parse_wgsl(wgsl: &str) -> Result<naga::Module, ShaderCompileError> {
@@ -288,16 +402,20 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             .unwrap();
         assert_eq!(compiler.cache_len(), 1);
 
-        let msl_second = compiler
-            .compile_wgsl(
+        let (msl_second, reflected) = compiler
+            .compile_with_reflection(
                 TEST_WGSL,
                 ShaderStage::Fragment,
                 "fs_main",
                 ShaderFormatCap::Msl,
             )
             .unwrap();
+        assert_eq!(
+            reflected,
+            &NagaShaderCompiler::reflect_wgsl(TEST_WGSL).unwrap()
+        );
+        assert_eq!(&msl_first, msl_second);
         assert_eq!(compiler.cache_len(), 1);
-        assert_eq!(msl_first, msl_second);
         assert!(matches!(
             msl_first,
             CompiledShaderArtifact::Msl { source, .. } if source.contains("fragment")
@@ -313,6 +431,80 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             .unwrap();
         assert_eq!(compiler.cache_len(), 2);
         assert!(matches!(spv, CompiledShaderArtifact::SpirV(words) if words[0] == 0x0723_0203));
+    }
+
+    #[test]
+    fn pairs_color_and_cube_samplers_in_both_shader_formats() {
+        // Deliberately declare the second pair before the first.
+        let wgsl = r#"
+@group(2) @binding(2) var env: texture_cube<f32>;
+@group(2) @binding(3) var env_sampler: sampler;
+@group(3) @binding(0) var<uniform> weight: vec4<f32>;
+@group(2) @binding(0) var paint: texture_2d<f32>;
+@group(2) @binding(1) var paint_sampler: sampler;
+
+@fragment fn fs_main(@location(0) normal: vec3<f32>) -> @location(0) vec4<f32> {
+    return mix(textureSample(paint, paint_sampler, normal.xy),
+               textureSample(env, env_sampler, normal), weight);
+}
+"#;
+        let mut compiler = NagaShaderCompiler::new();
+        let reflection = NagaShaderCompiler::reflect_wgsl(wgsl).unwrap();
+        assert_eq!(reflection.num_samplers, 2);
+        assert_eq!(reflection.num_uniform_buffers, 1);
+        let CompiledShaderArtifact::Msl { source, .. } = compiler
+            .compile_wgsl(wgsl, ShaderStage::Fragment, "fs_main", ShaderFormatCap::Msl)
+            .unwrap()
+        else {
+            panic!("expected MSL");
+        };
+        for declaration in [
+            "paint [[texture(0)]]",
+            "env [[texture(1)]]",
+            "paint_sampler [[sampler(0)]]",
+            "env_sampler [[sampler(1)]]",
+            "weight [[buffer(0)]]",
+        ] {
+            assert!(
+                source.contains(declaration),
+                "missing {declaration} in {source}"
+            );
+        }
+        let CompiledShaderArtifact::SpirV(words) = compiler
+            .compile_wgsl(
+                wgsl,
+                ShaderStage::Fragment,
+                "fs_main",
+                ShaderFormatCap::SpirV,
+            )
+            .unwrap()
+        else {
+            panic!("expected SPIR-V");
+        };
+        // Read OpDecorate Binding (33) and DescriptorSet (34) on each variable.
+        let mut descriptors = HashMap::<u32, [u32; 2]>::new();
+        let mut pos = 5;
+        while pos < words.len() {
+            let size = (words[pos] >> 16) as usize;
+            assert!(size > 0);
+            if words[pos] & 0xffff == 71 && matches!(words[pos + 2], 33 | 34) {
+                let pair = descriptors.entry(words[pos + 1]).or_insert([u32::MAX; 2]);
+                pair[(34 - words[pos + 2]) as usize] = words[pos + 3];
+            }
+            pos += size;
+        }
+        let mut slots = descriptors.into_values().collect::<Vec<_>>();
+        slots.sort_unstable();
+        assert_eq!(slots, [[2, 0], [2, 0], [2, 1], [2, 1], [3, 0]]);
+        let vs = sdl_bindings(&parse_wgsl(TEST_WGSL).unwrap(), ShaderStage::Vertex).unwrap();
+        assert_eq!(
+            vs.spv[&naga::ResourceBinding {
+                group: 0,
+                binding: 0
+            }]
+                .descriptor_set,
+            1
+        );
     }
 
     #[test]

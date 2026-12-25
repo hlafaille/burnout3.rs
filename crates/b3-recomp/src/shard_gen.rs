@@ -16,6 +16,45 @@ pub const MAX_FUNCS_PER_MODULE: usize = 64;
 /// Default number of lifted shard crates in the generated workspace.
 pub const DEFAULT_SHARD_COUNT: usize = 32;
 
+const HOT_CRATE: &str = "b3-lifted-hot";
+
+/// Retail Race samples spend most of the lifted CPU time in these loops.
+/// Keep cold code in its original shard and module so other edits stay cheap.
+/// This only changes the compiler profile. All dispatch entries are lifted.
+fn frequent_in_race(va: u32) -> bool {
+    matches!(va,
+        // Scene submission, material state and RenderWare draw helpers.
+        0x0003_8C60..=0x0003_B2B0 |
+        0x001A_D510..=0x001B_2940 |
+        0x001C_7710..=0x001C_7960 |
+        0x001D_7040..=0x001D_7D70 |
+        0x001D_ABA0..=0x001D_ABD0 |
+        // The per-frame decoder reached from 0x001CEB10 via 0x003019D6.
+        0x0030_0E7B..=0x0030_C891
+    )
+}
+
+/// The sampled game loop is spread across several shards. Use representative
+/// entry points so discovery changes cannot silently select a different shard.
+/// Level 2 lets rustc specialize guest memory checks on the render path.
+fn gameplay_optimization(functions: &[&DiscoveredFunction]) -> u8 {
+    // Keep the shard containing this function at level 1. With level 2
+    // we observed a compiler crash in recursive loop exit analysis.
+    let has = |addr| functions.iter().any(|f| f.entry_va == addr);
+    if has(0x0011_0AD0) {
+        1
+    } else if [0x0001_1640, 0x0003_67C0, 0x0016_F400, 0x001C_7430]
+        .into_iter()
+        .any(has)
+    {
+        2
+    } else if [0x001F_B0A0, 0x0020_D130, 0x0024_4DF0].into_iter().any(has) {
+        1
+    } else {
+        0
+    }
+}
+
 /// Inclusive virtual-address range of the retail XDK 1.0.5849 XMV/WMV2 decoder
 /// extracted into its own `opt-level = 3` crate (`b3-lifted-xmv`).
 pub const XMV_VA_START: u32 = 0x002C_BF30;
@@ -30,7 +69,7 @@ const XMV_CONVERT_YUV_VA: u32 = 0x002C_DC6D;
 /// Emits a standalone Cargo workspace under `out_dir` containing `shard_count`
 /// lifted crates (`b3-lifted-00`, `b3-lifted-01`, ..., hex formatted), an
 /// aggregator crate `b3-lifted-index` exposing `register_all(&mut DispatchTable)`,
-/// an `opt-level = 3` XMV decoder crate `b3-lifted-xmv`, and a thin runner
+/// an optional optimized `b3-lifted-hot` crate, the XMV decoder crate `b3-lifted-xmv`, and a thin runner
 /// crate `b3-lifted-runner` delegating to `burnout3::lifted_shims::run_lifted_cli`.
 ///
 /// Functions are sorted by `entry_va`, partitioned evenly across the shards,
@@ -60,7 +99,8 @@ pub fn emit_sharded_workspace(
     let base = total / shard_count;
     let rem = total % shard_count;
 
-    let mut shard_names = Vec::with_capacity(shard_count);
+    let mut shard_names = Vec::with_capacity(shard_count + 1);
+    let mut opt_levels = Vec::with_capacity(shard_count + 1);
     let mut cursor = 0usize;
 
     for shard_idx in 0..shard_count {
@@ -69,8 +109,20 @@ pub fn emit_sharded_workspace(
         cursor += count;
 
         let crate_name = format!("b3-lifted-{shard_idx:02x}");
+        opt_levels.push(gameplay_optimization(shard_funcs));
         emit_shard_crate(out_dir, &crate_name, xbe, shard_funcs)?;
         shard_names.push(crate_name);
+    }
+
+    let hot: Vec<_> = sorted
+        .iter()
+        .copied()
+        .filter(|f| frequent_in_race(f.entry_va))
+        .collect();
+    if !hot.is_empty() {
+        emit_shard_crate(out_dir, HOT_CRATE, xbe, &hot)?;
+        shard_names.push(HOT_CRATE.to_owned());
+        opt_levels.push(3);
     }
 
     let xmv_funcs: Vec<&DiscoveredFunction> = sorted
@@ -87,7 +139,7 @@ pub fn emit_sharded_workspace(
         xmv_get_next_frame.as_deref(),
         xmv_convert_yuv.as_deref(),
     )?;
-    emit_workspace_cargo_toml(out_dir, &shard_names, &b3_runtime_toml)?;
+    emit_workspace_cargo_toml(out_dir, &shard_names, &opt_levels, &b3_runtime_toml)?;
 
     Ok(())
 }
@@ -211,6 +263,9 @@ fn emit_shard_crate(
         let _ = writeln!(mod_src);
 
         for func in chunk {
+            if crate_name != HOT_CRATE && frequent_in_race(func.entry_va) {
+                continue;
+            }
             let code_bytes = extract_func_code(xbe, func)?;
             let lifted = lift_function_to_rust(func, code_bytes)?;
             let _ = writeln!(mod_src, "{lifted}");
@@ -445,6 +500,7 @@ fn emit_runner_crate(
 fn emit_workspace_cargo_toml(
     out_dir: &Path,
     shard_names: &[String],
+    opt_levels: &[u8],
     b3_runtime_toml: &str,
 ) -> Result<(), RecompError> {
     let mut cargo = String::new();
@@ -462,32 +518,43 @@ fn emit_workspace_cargo_toml(
     let _ = writeln!(cargo, "[workspace.dependencies]");
     let _ = writeln!(cargo, "b3-runtime = {{ path = \"{b3_runtime_toml}\" }}");
     let _ = writeln!(cargo);
-    let _ = writeln!(cargo, "# Disable DWARF debuginfo for generated lifted shards only;");
-    let _ = writeln!(cargo, "# handwritten crates keep default dev debuginfo.");
-    for name in shard_names {
+    let _ = writeln!(
+        cargo,
+        "# Keep debug symbols for bringup overrides and device code."
+    );
+    for (name, &level) in shard_names.iter().zip(opt_levels) {
         let _ = writeln!(cargo, "[profile.dev.package.{name}]");
         let _ = writeln!(cargo, "debug = 0");
-        if name == "b3-lifted-1d" {
+        if level > 0 {
+            let _ = writeln!(cargo, "opt-level = {level}");
+        }
+        if name == "b3-lifted-1d" || level > 0 {
             let _ = writeln!(cargo, "debug-assertions = false");
             let _ = writeln!(cargo, "overflow-checks = false");
         }
     }
     let _ = writeln!(cargo, "[profile.dev.package.b3-lifted-index]");
     let _ = writeln!(cargo, "debug = 0");
-    let _ = writeln!(cargo, "[profile.dev.package.b3-lifted-xmv]");
-    let _ = writeln!(cargo, "debug = 0");
-    let _ = writeln!(cargo, "opt-level = 3");
-    let _ = writeln!(cargo, "debug-assertions = false");
-    let _ = writeln!(cargo, "overflow-checks = false");
-    let _ = writeln!(cargo, "[profile.dev.package.b3-gpu-bridge]");
-    let _ = writeln!(cargo, "debug = 0");
-    let _ = writeln!(cargo, "opt-level = 3");
-    let _ = writeln!(cargo, "debug-assertions = false");
-    let _ = writeln!(cargo, "overflow-checks = false");
-    let _ = writeln!(cargo, "[profile.dev.package.b3-lifted-runner]");
-    let _ = writeln!(cargo, "opt-level = 2");
-    let _ = writeln!(cargo, "debug-assertions = false");
-    let _ = writeln!(cargo, "overflow-checks = false");
+    for (name, level, strip_debug) in [
+        ("b3-lifted-xmv", 3, true),
+        ("b3-gpu-bridge", 3, true),
+        ("b3-lifted-runner", 2, false),
+        ("b3-runtime", 3, false),
+        ("burnout3", 2, false),
+        ("b3-xbox-d3d8", 3, false),
+        ("b3-platform-sdl3", 3, false),
+        ("naga", 2, false),
+        ("b3-xbox-dsound", 3, false),
+        ("b3-rw-shim", 3, false),
+    ] {
+        let _ = writeln!(cargo, "[profile.dev.package.{name}]");
+        if strip_debug {
+            let _ = writeln!(cargo, "debug = 0");
+        }
+        let _ = writeln!(cargo, "opt-level = {level}");
+        let _ = writeln!(cargo, "debug-assertions = false");
+        let _ = writeln!(cargo, "overflow-checks = false");
+    }
 
     write_if_changed(&out_dir.join("Cargo.toml"), &cargo)?;
 
@@ -550,6 +617,51 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("create temp out dir");
         dir
+    }
+
+    #[test]
+    fn optimized_functions_are_registered_once_without_moving_their_neighbors() {
+        let busy = 0x001c_7430;
+        let entry = 0x001c_7710;
+        let xbe = build_xbe_with_code(busy, &vec![0xc3; (entry - busy + 1) as usize]);
+        let functions = [busy, entry - 1, entry].map(|va| DiscoveredFunction {
+            entry_va: va,
+            end_va: va + 1,
+            section: ".text".into(),
+            blocks: vec![BasicBlock {
+                start_va: va,
+                end_va: va + 1,
+                successors: vec![],
+            }],
+            direct_calls: vec![],
+            jump_tables: vec![],
+            reg_inputs_before_write: 0,
+        });
+        let mut large = functions[0].clone();
+        large.entry_va = 0x0011_0ad0;
+        assert_eq!(gameplay_optimization(&[&large, &functions[0]]), 1);
+        let dir = temp_out_dir("hot");
+        emit_sharded_workspace(&dir, &xbe, &functions, 2).unwrap();
+        let registered =
+            |name: &str| fs::read_to_string(dir.join(name).join("src/lib.rs")).unwrap();
+        assert!(registered("b3-lifted-00").contains("sub_001C770F"));
+        assert!(!registered("b3-lifted-01").contains("sub_001C7710"));
+        assert_eq!(registered(HOT_CRATE).matches("sub_001C7710").count(), 1);
+        assert_eq!(
+            registered("b3-lifted-index")
+                .matches("b3_lifted_hot::register_shard")
+                .count(),
+            1
+        );
+        let cargo = fs::read_to_string(dir.join("Cargo.toml")).unwrap();
+        assert!(cargo.contains("[profile.dev.package.b3-lifted-00]\ndebug = 0\nopt-level = 2"));
+        assert!(!cargo.contains("[profile.dev.package.b3-lifted-01]\ndebug = 0\nopt-level"));
+        assert!(cargo.contains("[profile.dev.package.b3-lifted-hot]\ndebug = 0\nopt-level = 3"));
+        assert!(cargo.contains("[profile.dev.package.naga]\nopt-level = 2"));
+        for krate in ["b3-xbox-d3d8", "b3-platform-sdl3", "b3-runtime"] {
+            assert!(cargo.contains(&format!("[profile.dev.package.{krate}]\nopt-level = 3")));
+        }
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

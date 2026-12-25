@@ -6,7 +6,7 @@ use std::fmt;
 pub const XBOX_ADPCM_BLOCK_BYTES_PER_CH: usize = 36;
 
 /// Number of PCM samples (frames per channel) emitted per Xbox IMA ADPCM block.
-pub const XBOX_ADPCM_SAMPLES_PER_BLOCK: usize = 65;
+pub const XBOX_ADPCM_SAMPLES_PER_BLOCK: usize = 64;
 
 /// Standard IMA ADPCM step-size lookup table (89 entries).
 const IMA_STEP_TABLE: [i32; 89] = [
@@ -72,10 +72,8 @@ fn decode_nibble(nibble: u8, predictor: &mut i32, step_index: &mut i32) -> i16 {
 
 /// Decodes a single Xbox IMA ADPCM block into interleaved 16-bit signed PCM samples.
 ///
-/// Each channel has a 4-byte header (`predictor: i16 LE`, `step_index: u8` clamped to `0..=88`,
-/// `reserved: u8`) emitting the initial predictor sample, followed by 8 iterations of 4-byte
-/// (8-nibble) words per channel emitting `8 * 8 = 64` additional samples per channel (65 frames
-/// total interleaved across `channels`).
+/// The header predictor is frame zero. Xbox playback uses only the first
+/// 63 nibbles after it. The last high nibble can duplicate the next predictor.
 pub fn decode_xbox_adpcm_block(
     block: &[u8],
     channels: usize,
@@ -129,10 +127,9 @@ pub fn decode_xbox_adpcm_block(
                 s += 1;
             }
         }
-        for s in 0..8 {
-            for ch in 0..channels {
-                out_interleaved_i16.push(chunk_samples[ch][s]);
-            }
+        let count = if chunk == 7 { 7 } else { 8 };
+        for s in 0..count {
+            out_interleaved_i16.extend(chunk_samples.iter().map(|channel| channel[s]));
         }
     }
 
