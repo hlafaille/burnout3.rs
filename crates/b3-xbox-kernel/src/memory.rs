@@ -25,6 +25,12 @@ const OFF_XBOX_HARDWARE_INFO: u32 = 0x0010;
 const OFF_XBOX_KRNL_VERSION: u32 = 0x0020;
 const OFF_XE_IMAGE_FILE_NAME: u32 = 0x0030;
 const OFF_XE_IMAGE_FILE_NAME_BUF: u32 = 0x0040;
+const OFF_XBOX_HD_KEY: u32 = 0x0100;
+const OFF_XBOX_SIGNATURE_KEY: u32 = 0x0110;
+const OFF_XBOX_ALT_SIGNATURE_KEYS: u32 = 0x0120;
+
+const XBOX_HD_KEY_BYTES: [u8; 16] = *b"Burnout3HDKey\x01\x02\x03";
+const XBOX_SIGNATURE_KEY_BYTES: [u8; 16] = *b"Burnout3SigKey01";
 
 const XBOX_IMAGE_NAME: &[u8] = br"\??\D:\default.xbe";
 
@@ -54,7 +60,10 @@ const ORD_MM_SET_ADDRESS_PROTECT: u16 = 182;
 const ORD_NT_ALLOCATE_VIRTUAL_MEMORY: u16 = 184;
 const ORD_NT_FREE_VIRTUAL_MEMORY: u16 = 199;
 const ORD_XBOX_HARDWARE_INFO: u16 = 322;
+const ORD_XBOX_HD_KEY: u16 = 323;
 const ORD_XBOX_KRNL_VERSION: u16 = 324;
+const ORD_XBOX_SIGNATURE_KEY: u16 = 325;
+const ORD_XBOX_ALT_SIGNATURE_KEYS: u16 = 354;
 const ORD_XE_IMAGE_FILE_NAME: u16 = 356;
 
 /// Error returned when mapping an [`XbeImage`] or kernel export table into guest memory fails.
@@ -150,6 +159,9 @@ pub fn map_xbe_into_guest(
     let xbox_krnl_version_va = KERNEL_DATA_BASE_VA + OFF_XBOX_KRNL_VERSION;
     let xe_image_file_name_va = KERNEL_DATA_BASE_VA + OFF_XE_IMAGE_FILE_NAME;
     let xe_image_file_name_buf_va = KERNEL_DATA_BASE_VA + OFF_XE_IMAGE_FILE_NAME_BUF;
+    let xbox_hd_key_va = KERNEL_DATA_BASE_VA + OFF_XBOX_HD_KEY;
+    let xbox_sig_key_va = KERNEL_DATA_BASE_VA + OFF_XBOX_SIGNATURE_KEY;
+    let xbox_alt_sig_keys_va = KERNEL_DATA_BASE_VA + OFF_XBOX_ALT_SIGNATURE_KEYS;
 
     mem.set_permissions(KERNEL_DATA_BASE_VA, PAGE_SIZE, PagePerm::READ | PagePerm::WRITE);
     kernel
@@ -193,13 +205,28 @@ pub fn map_xbe_into_guest(
     mem.write_u8(xe_image_file_name_buf_va + XBOX_IMAGE_NAME.len() as u32, 0)
         .map_err(|e| KernelLoadError(format!("failed to terminate XeImageFileName: {e}")))?;
 
+    // Deterministic non-zero console keys so savegame HMAC-SHA1 signatures match across restarts.
+    mem.write_bytes(xbox_hd_key_va, &XBOX_HD_KEY_BYTES)
+        .map_err(|e| KernelLoadError(format!("failed to write XboxHDKey: {e}")))?;
+    mem.write_bytes(xbox_sig_key_va, &XBOX_SIGNATURE_KEY_BYTES)
+        .map_err(|e| KernelLoadError(format!("failed to write XboxSignatureKey: {e}")))?;
+    for i in 0u32..16 {
+        let mut alt = XBOX_SIGNATURE_KEY_BYTES;
+        alt[15] = alt[15].wrapping_add(i as u8);
+        mem.write_bytes(xbox_alt_sig_keys_va + i * 16, &alt)
+            .map_err(|e| KernelLoadError(format!("failed to write XboxAlternateSignatureKeys[{i}]: {e}")))?;
+    }
+
     // 4. Patch kernel thunk slots before locking read-only sections.
     for imp in xbe.kernel_imports() {
         let target_va = match imp.ordinal {
             ORD_KE_TICK_COUNT => ke_tick_count_va,
             ORD_LAUNCH_DATA_PAGE => launch_data_page_va,
             ORD_XBOX_HARDWARE_INFO => xbox_hw_info_va,
+            ORD_XBOX_HD_KEY => xbox_hd_key_va,
             ORD_XBOX_KRNL_VERSION => xbox_krnl_version_va,
+            ORD_XBOX_SIGNATURE_KEY => xbox_sig_key_va,
+            ORD_XBOX_ALT_SIGNATURE_KEYS => xbox_alt_sig_keys_va,
             ORD_XE_IMAGE_FILE_NAME => xe_image_file_name_va,
             ord => dispatch.alloc_synthetic_thunk(format!("xboxkrnl::ordinal_{ord}")),
         };
