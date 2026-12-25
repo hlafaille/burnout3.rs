@@ -19,6 +19,7 @@ members = [
     "crates/b3-xbox-xmv",
     "crates/b3-rw-shim",
     "crates/b3-oracle",
+    "crates/b3-mods",
 ]
 
 [workspace.package]

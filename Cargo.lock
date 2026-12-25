@@ -44,6 +44,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "b3-mods"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "thiserror",
+ "toml",
+]
+
+[[package]]
 name = "b3-oracle"
 version = "0.1.0"
 dependencies = [
