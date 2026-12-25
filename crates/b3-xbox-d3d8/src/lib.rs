@@ -18,7 +18,11 @@ use b3_runtime::DispatchTable;
 pub const PUSHBUFFER_RING_SIZE: usize = 2 * 1024 * 1024;
 
 /// Default base virtual address for D3D8 guest-memory allocations.
-pub const D3D8_GUEST_HEAP_BASE: u32 = 0x0400_0000;
+/// Placed outside `b3_xbox_kernel`'s `GUEST_HEAP_BASE_VA..GUEST_HEAP_LIMIT_VA`
+/// (`0x0100_0000..0x6FFF_0000`) and below `KERNEL_DATA_BASE_VA` (`0x7E00_0000`)
+/// so kernel heap allocations (e.g. XMV Y/U/V framebuffers) never overwrite `D3DDevice`
+/// or the pushbuffer ring.
+pub const D3D8_GUEST_HEAP_BASE: u32 = 0x7000_0000;
 
 /// Metadata tracked for each guest-visible `D3DResource` (texture, surface, VB, or IB).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
