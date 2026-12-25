@@ -175,10 +175,38 @@ fn hash_texture_content(
     palette_bgra: Option<&[[u8; 4]; 256]>,
 ) -> u64 {
     const FNV_OFFSET: u64 = 0xCBF2_9CE4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01B3;
     let mut h = fnv1a_update(FNV_OFFSET, &width.to_le_bytes());
     h = fnv1a_update(h, &height.to_le_bytes());
     h = fnv1a_update(h, &[fmt as u8]);
-    h = fnv1a_update(h, src);
+    h = fnv1a_update(h, &(src.len() as u64).to_le_bytes());
+
+    // Hash 8-byte words directly (much faster than byte-by-byte in unoptimized builds).
+    // For large streaming textures (> 64 KiB, e.g. 640x480 XMV frames), sample strided
+    // 8-byte words plus head/middle/tail so per-frame hashing stays sub-millisecond.
+    if src.len() > 65_536 {
+        let step = (src.len() / 256).max(8) & !7;
+        let mut off = 0usize;
+        while off + 8 <= src.len() {
+            let word = u64::from_le_bytes(src[off..off + 8].try_into().unwrap());
+            h ^= word;
+            h = h.wrapping_mul(FNV_PRIME);
+            off += step;
+        }
+        let tail = src.len() - 8;
+        let word = u64::from_le_bytes(src[tail..tail + 8].try_into().unwrap());
+        h ^= word;
+        h = h.wrapping_mul(FNV_PRIME);
+    } else {
+        let mut chunks = src.chunks_exact(8);
+        for chunk in &mut chunks {
+            let word = u64::from_le_bytes(chunk.try_into().unwrap());
+            h ^= word;
+            h = h.wrapping_mul(FNV_PRIME);
+        }
+        h = fnv1a_update(h, chunks.remainder());
+    }
+
     if let Some(pal) = palette_bgra {
         for entry in pal {
             h = fnv1a_update(h, entry);
@@ -292,6 +320,7 @@ pub struct GpuBridge {
     width: u32,
     height: u32,
     textures: HashMap<GuestTextureKey, TextureId>,
+    slot_textures: HashMap<(u32, u32, u32, XboxTexFormat, usize), (GuestTextureKey, TextureId)>,
     shaders: HashMap<(ShaderStage, u64), ShaderId>,
     pipelines: HashMap<PipelineCacheKey, PipelineId>,
 }
@@ -303,12 +332,15 @@ impl GpuBridge {
             width,
             height,
             textures: HashMap::new(),
+            slot_textures: HashMap::new(),
             shaders: HashMap::new(),
             pipelines: HashMap::new(),
         }
     }
 
     /// Decode and upload an Xbox guest texture if not already cached under its guest range and content hash.
+    /// Reuses the existing GPU texture in-place when dynamic content (e.g. XMV video frames) updates at
+    /// the same `(guest_va, width, height, fmt, byte_len)` slot instead of leaking new GPU textures.
     #[allow(clippy::too_many_arguments)]
     pub fn upload_or_get_guest_texture(
         &mut self,
@@ -320,16 +352,27 @@ impl GpuBridge {
         src: &[u8],
         palette_bgra: Option<&[[u8; 4]; 256]>,
     ) -> Result<TextureId, TexDecodeError> {
+        let content_hash = hash_texture_content(width, height, fmt, src, palette_bgra);
         let key = GuestTextureKey {
             guest_va,
             byte_len: src.len(),
-            content_hash: hash_texture_content(width, height, fmt, src, palette_bgra),
+            content_hash,
         };
         if let Some(&id) = self.textures.get(&key) {
             return Ok(id);
         }
 
         let rgba = decode_xbox_texture_to_rgba8(src, width, height, fmt, palette_bgra)?;
+        let slot_key = (guest_va, width, height, fmt, src.len());
+        if let Some((old_key, existing_id)) = self.slot_textures.get_mut(&slot_key) {
+            let id = *existing_id;
+            self.textures.remove(old_key);
+            *old_key = key.clone();
+            gpu.upload_texture_data(id, 0, &rgba);
+            self.textures.insert(key, id);
+            return Ok(id);
+        }
+
         let id = gpu.create_texture(TextureDesc {
             width,
             height,
@@ -337,6 +380,7 @@ impl GpuBridge {
             mip_levels: 1,
         });
         gpu.upload_texture_data(id, 0, &rgba);
+        self.slot_textures.insert(slot_key, (key.clone(), id));
         self.textures.insert(key, id);
         Ok(id)
     }
@@ -360,6 +404,11 @@ impl GpuBridge {
             } else {
                 true
             }
+        });
+        self.slot_textures.retain(|&(va, _, _, _, blen), _| {
+            let tex_start = u64::from(va);
+            let tex_end = tex_start.saturating_add(blen as u64);
+            !(tex_start < range_end && range_start < tex_end)
         });
 
         for tex_id in evicted {
@@ -867,5 +916,56 @@ mod tests {
         )
         .validate(&fs_col_mod)
         .expect("validate untextured fs");
+    }
+
+    #[test]
+    fn dynamic_texture_slot_reuses_gpu_texture_in_place() {
+        let mut bridge = GpuBridge::new(640, 480);
+        let mut gpu = RecordingGpu::default();
+        let frame1 = vec![0x11u8; 4 * 4 * 4];
+        let frame2 = vec![0x22u8; 4 * 4 * 4];
+
+        let id1 = bridge
+            .upload_or_get_guest_texture(
+                &mut gpu,
+                0x021B_1400,
+                4,
+                4,
+                XboxTexFormat::LinearA8R8G8B8,
+                &frame1,
+                None,
+            )
+            .unwrap();
+        let id2 = bridge
+            .upload_or_get_guest_texture(
+                &mut gpu,
+                0x021B_1400,
+                4,
+                4,
+                XboxTexFormat::LinearA8R8G8B8,
+                &frame2,
+                None,
+            )
+            .unwrap();
+
+        assert_eq!(id1, id2, "same dynamic slot must reuse existing TextureId");
+        assert_eq!(gpu.created_textures, 1, "must not leak new GPU textures");
+        assert_eq!(bridge.cached_texture_count(), 1);
+
+        bridge.invalidate_guest_range(&mut gpu, 0x021B_1400, frame2.len());
+        assert_eq!(bridge.cached_texture_count(), 0);
+        let id3 = bridge
+            .upload_or_get_guest_texture(
+                &mut gpu,
+                0x021B_1400,
+                4,
+                4,
+                XboxTexFormat::LinearA8R8G8B8,
+                &frame2,
+                None,
+            )
+            .unwrap();
+        assert_ne!(id3, id1, "after invalidation a new TextureId should be allocated");
+        assert_eq!(gpu.created_textures, 2);
     }
 }

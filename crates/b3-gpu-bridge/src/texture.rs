@@ -288,9 +288,14 @@ pub fn decode_xbox_texture_to_rgba8(
         XboxTexFormat::LinearA8R8G8B8 => {
             let expected = pixel_count * 4;
             check_len(src.len(), expected)?;
-            let mut out = Vec::with_capacity(expected);
-            for px in src[..expected].chunks_exact(4) {
-                out.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+            let mut out = vec![0u8; expected];
+            for (dst, spx) in out
+                .chunks_exact_mut(4)
+                .zip(src[..expected].chunks_exact(4))
+            {
+                let p = u32::from_ne_bytes([spx[0], spx[1], spx[2], spx[3]]);
+                let sw = (p & 0xFF00_FF00) | ((p & 0x00FF_0000) >> 16) | ((p & 0x0000_00FF) << 16);
+                dst.copy_from_slice(&sw.to_ne_bytes());
             }
             Ok(out)
         }
